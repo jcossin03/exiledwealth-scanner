@@ -44,10 +44,19 @@ sealed class IconCache : IIconSource
                     var bytes = await Http.GetByteArrayAsync(uri, token);
                     // A PNG of sensible size, nothing else reaches the image decoder.
                     if (bytes.Length > MaxIconBytes || !bytes.AsSpan().StartsWith(PngSignature)) { Interlocked.Increment(ref failed); return; }
-                    await File.WriteAllBytesAsync(FileFor(path), bytes, token);
+                    // Written beside it, then moved into place: a read (Get) never finds half a file, which it would
+                    // take for a broken download and try to delete while this write still has it open.
+                    var file = FileFor(path);
+                    var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        await File.WriteAllBytesAsync(tmp, bytes, token);
+                        File.Move(tmp, file, overwrite: true);
+                    }
+                    finally { TryDelete(tmp); }
                     Interlocked.Increment(ref fetched);
                 }
-                catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) { Interlocked.Increment(ref failed); }
+                catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException) { Interlocked.Increment(ref failed); }
             });
         if (fetched + failed > 0) _log($"item pictures: {fetched} downloaded, {failed} failed");
     }
@@ -57,9 +66,9 @@ sealed class IconCache : IIconSource
         if (_loaded.TryGetValue(path, out var hit)) return hit;
         var file = FileFor(path);
         if (!File.Exists(file)) return null; // not downloaded yet: the slot is skipped this time
-        if (new FileInfo(file).Length > MaxIconBytes) { File.Delete(file); return null; }
         try
         {
+            if (new FileInfo(file).Length > MaxIconBytes) { TryDelete(file); return null; }
             using var bmp = new Bitmap(file);
             var bits = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             var px = new byte[bmp.Width * bmp.Height * 4];
@@ -69,10 +78,17 @@ sealed class IconCache : IIconSource
             for (int i = 0; i < px.Length; i += 4) (px[i], px[i + 2]) = (px[i + 2], px[i]);
             return _loaded[path] = new IconImage(bmp.Width, bmp.Height, px);
         }
-        catch (Exception e) when (e is ArgumentException or IOException or ExternalException)
+        catch (Exception e) when (e is ArgumentException or IOException or ExternalException or UnauthorizedAccessException)
         {
-            File.Delete(file); // a broken download; fetched again next time
+            TryDelete(file); // a broken download; fetched again next time
             return null;
         }
+    }
+
+    /// <summary>Deletes a file if it can; a read must not fail because a cache file is held or already gone.</summary>
+    static void TryDelete(string file)
+    {
+        try { File.Delete(file); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 }

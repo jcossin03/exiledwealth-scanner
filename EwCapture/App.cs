@@ -19,6 +19,8 @@ sealed class App : ApplicationContext
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExiledWealth");
     /// <summary>From the csproj's Version, so releases and the app never disagree.</summary>
     public static readonly string Version = typeof(App).Assembly.GetName().Version!.ToString(3);
+    // Reads nothing, and sits above anything that could log: Log locks it.
+    static readonly object LogLock = new();
     public static string ToolVersion => $"ew-capture {Version}";
     /// <summary>The read key the player picked; absent, <see cref="ReadKey.Default"/>.</summary>
     static string ReadKeyPath => Path.Combine(DataDir, "read-key.txt");
@@ -31,7 +33,7 @@ sealed class App : ApplicationContext
     static string AutoUpdatePath => Path.Combine(DataDir, "auto-update.txt");
     // Retries start at 30 s. While the server can't take uploads they stretch toward five minutes, or to
     // what Retry-After asks: an outage must not be met by every scanner knocking twice a minute.
-    static readonly TimeSpan RetryMin = TimeSpan.FromSeconds(30), RetryMax = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan RetryMin = TimeSpan.FromSeconds(30), RetryMax = TimeSpan.FromMinutes(5), RetryAfterMax = TimeSpan.FromHours(24);
     /// <summary>Set by a server switch: Program starts a fresh copy once this one has let go of its mutex.</summary>
     public static bool RestartRequested { get; private set; }
 
@@ -60,6 +62,7 @@ sealed class App : ApplicationContext
     string? _layoutsVersion;
     SynchronizationContext? _ui;
     readonly ScannerApi _api;
+    readonly HttpClient _http;
     readonly System.Windows.Forms.Timer _retry = new() { Interval = (int)RetryMin.TotalMilliseconds };
     DateTime _nextAttempt = DateTime.MinValue;
     // Reads are sent in batches (UploadBatch decides): a new read waits 30 s for the next press, so reading
@@ -95,7 +98,7 @@ sealed class App : ApplicationContext
         _queue = new UploadQueue(_server.CapturesDir);
         _snapshots = new SnapshotQueue(_server.SnapshotsDir);
         _tokens = new TokenStore(_server);
-        var http = new HttpClient { BaseAddress = _server.BaseUrl, Timeout = TimeSpan.FromSeconds(60) };
+        var http = _http = new HttpClient { BaseAddress = _server.BaseUrl, Timeout = TimeSpan.FromSeconds(60) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"ew-capture/{Version} (+https://exiledwealth.com)");
         var token = _tokens.Load();
         _api = new ScannerApi(http, token);
@@ -129,8 +132,12 @@ sealed class App : ApplicationContext
         _readKeyItem.Click += (_, _) => ChangeReadKey();
         _autoUpdateItem.CheckedChanged += (_, _) =>
         {
-            try { if (_autoUpdateItem.Checked) File.WriteAllText(AutoUpdatePath, "on"); else File.Delete(AutoUpdatePath); }
-            catch (IOException e) { Log($"couldn't remember the auto-update setting: {e.Message}"); }
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                if (_autoUpdateItem.Checked) File.WriteAllText(AutoUpdatePath, "on"); else File.Delete(AutoUpdatePath);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't remember the auto-update setting: {e.Message}"); }
             Log($"auto update {(_autoUpdateItem.Checked ? "on" : "off")}");
             if (_autoUpdateItem.Checked) ApplyUpdateIfIdle();
         };
@@ -386,7 +393,7 @@ sealed class App : ApplicationContext
         // a press mid-link waits for the link: say so, and don't copy the screen for nothing.
         if (_link.Kind is LinkKind.Linking || (_link.Kind is LinkKind.Unlinked && !_tabs.Ready))
         { _lastRead = "Not linked: choose Link to account in the tray menu first"; RefreshMenu(); return; }
-        // The last press is still in its tab-name OCR: say so, and don't copy the screen for nothing.
+        // The last press is still being read: say so, and don't copy the screen for nothing.
         if (_tabs.Busy) { _lastRead = "Still reading the last press: press again"; RefreshMenu(); return; }
         var diagnose = _server.IsDev && _link.Token is not null;
         GameWindow.Capture capture;
@@ -401,7 +408,7 @@ sealed class App : ApplicationContext
         }
         catch (Exception e) { Log($"read failed: {e}"); return; }
         _ = _tabs.ReadAsync(capture.Frame);
-        if (diagnose) QueueDiagnostic(capture);
+        if (diagnose) _ = QueueDiagnostic(capture);
     }
 
     /// <summary>The saved read key, or the default when there's none (or it's unreadable).</summary>
@@ -483,7 +490,7 @@ sealed class App : ApplicationContext
     async Task LoadLayouts()
     {
         LoadCachedLayouts();
-        if (_link.Token is null) return;
+        if (_link.Token is not { } token) return;
         try
         {
             var fresh = await _api.GetLayoutsAsync(_layoutsVersion);
@@ -493,7 +500,14 @@ sealed class App : ApplicationContext
             await File.WriteAllTextAsync(LayoutsPath, fresh.Value.Json);
             UseLayouts(set);
         }
-        catch (Exception e) when (e is HttpRequestException or ScannerException or TaskCanceledException or JsonException or IOException)
+        // A 401 says the token was revoked, as one for an upload would: unlink now, not at the next press.
+        catch (ScannerException e) when (e.Unauthorized)
+        {
+            Log("layouts refresh: 401");
+            Link(new LinkEvent.Refused(token));
+        }
+        // Anything escaping here would take down the tray app (this runs from a timer).
+        catch (Exception e)
         {
             Log($"layouts refresh failed: {e.Message}");
         }
@@ -509,26 +523,31 @@ sealed class App : ApplicationContext
     }
 
     /// <summary>Dev only: queue the read key's screen copy as a diagnostic screenshot.</summary>
-    void QueueDiagnostic(GameWindow.Capture capture)
+    async Task QueueDiagnostic(GameWindow.Capture capture)
     {
         if (!_server.IsDev) return;
+        try
+        {
+            var label = string.IsNullOrEmpty(_label) ? null : _label;
+            var capturedAt = DateTimeOffset.UtcNow;
+            // Encoding a whole window as PNG takes a while: off the UI thread, like the read of the same copy.
+            var (png, meta) = await Task.Run(() =>
+            {
+                var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                var meta = new CaptureMeta(ToolVersion, capturedAt, label, capture.Client, capture.Monitor,
+                    new GameInfo(capture.Process, capture.WindowMode, GameConfig.ReadRelevant(GameConfig.FindConfigFile(docs))));
+                return (capture.ToPng(), meta.ToJson());
+            });
+            var id = _queue.Enqueue(png, meta);
+            Log($"captured {id}: {capture.Client.Width}x{capture.Client.Height} {capture.WindowMode}, {png.Length:N0} bytes, label {label ?? "-"}");
 
-        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        var meta = new CaptureMeta(
-            ToolVersion,
-            DateTimeOffset.UtcNow,
-            string.IsNullOrEmpty(_label) ? null : _label,
-            capture.Client,
-            capture.Monitor,
-            new GameInfo(capture.Process, capture.WindowMode, GameConfig.ReadRelevant(GameConfig.FindConfigFile(docs))));
-        var png = capture.ToPng();
-        var id = _queue.Enqueue(png, meta.ToJson());
-        Log($"captured {id}: {capture.Client.Width}x{capture.Client.Height} {capture.WindowMode}, {png.Length:N0} bytes, label {_label ?? "-"}");
-
-        var warn = capture.WindowMode == "windowed" ? " (game is windowed: borderless is better)" : "";
-        Notify($"Captured {capture.Client.Width}x{capture.Client.Height}{warn}", ToolTipIcon.None);
-        RefreshMenu();
-        _ = Drain();
+            var warn = capture.WindowMode == "windowed" ? " (game is windowed: borderless is better)" : "";
+            Notify($"Captured {capture.Client.Width}x{capture.Client.Height}{warn}", ToolTipIcon.None);
+        }
+        // Anything escaping here would take down the tray app.
+        catch (Exception e) { Log($"diagnostic capture failed: {e}"); return; }
+        finally { RefreshMenu(); }
+        await Drain();
     }
 
     async Task Drain()
@@ -600,8 +619,11 @@ sealed class App : ApplicationContext
             if (string.IsNullOrEmpty(code)) return;
             LinkResult result;
             try { result = await _api.LinkAsync(code, Environment.MachineName); }
-            catch (Exception e) when (e is HttpRequestException or ScannerException or TaskCanceledException)
+            // Anything: a 200 that isn't the JSON we expect (a captive portal's page) throws JsonException, and
+            // escaping from this async void click handler would take down the tray app.
+            catch (Exception e)
             {
+                Log($"link failed: {e.Message}");
                 Modal(() => MessageBox.Show($"Couldn't link: {e.Message}", "Exiled Wealth", MessageBoxButtons.OK, MessageBoxIcon.Warning));
                 return;
             }
@@ -632,12 +654,15 @@ sealed class App : ApplicationContext
     /// <summary>
     /// The next try waits for Retry-After when the server gave one, else twice as long as last time, up to
     /// five minutes. A wait past five minutes (the day's budget is spent) keeps the timer at five minutes and
-    /// lets <see cref="Drain"/> return early until it has passed.
+    /// lets <see cref="Drain"/> return early until it has passed. Never more than <see cref="RetryAfterMax"/>:
+    /// the site asks at most until midnight UTC, and anything longer (a proxy, a bad date) would stop uploads
+    /// until a restart.
     /// </summary>
     void Backoff(TimeSpan? retryAfter)
     {
         var wait = retryAfter ?? TimeSpan.FromMilliseconds(Math.Min(_retry.Interval * 2, RetryMax.TotalMilliseconds));
         if (wait < RetryMin) wait = RetryMin;
+        if (wait > RetryAfterMax) wait = RetryAfterMax;
         _retry.Interval = (int)Math.Min(wait.TotalMilliseconds, RetryMax.TotalMilliseconds);
         _nextAttempt = DateTime.UtcNow + wait;
         Log($"server can't take uploads right now: next try in {(int)wait.TotalSeconds} s");
@@ -694,7 +719,14 @@ sealed class App : ApplicationContext
 
     async Task RetryRejected()
     {
-        var n = _queue.RequeueRejected();
+        int n;
+        // Called from an async void menu handler: a file that won't move must not take down the tray app.
+        try { n = _queue.RequeueRejected(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"couldn't requeue rejected captures: {e.Message}");
+            return;
+        }
         Log($"requeued {n} rejected captures");
         _lastUpload = $"{DateTime.Now:HH:mm} requeued {n} rejected";
         RefreshMenu();
@@ -718,15 +750,20 @@ sealed class App : ApplicationContext
     /// <summary>One timestamped line per event. Never throws: logging must not break capturing.</summary>
     static void Log(string line)
     {
-        try
+        // Lines also come from worker threads (the picture prefetch): one writer at a time, or one of two
+        // lines at once is lost to the other's open file.
+        lock (LogLock)
         {
-            Directory.CreateDirectory(DataDir);
-            // Start over past 1 MB rather than grow forever.
-            if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 1_000_000) File.Delete(LogPath);
-            File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                // Start over past 1 MB rather than grow forever.
+                if (File.Exists(LogPath) && new FileInfo(LogPath).Length > 1_000_000) File.Delete(LogPath);
+                File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
     }
 
     void Notify(string text, ToolTipIcon icon) => _tray.ShowBalloonTip(3000, "Exiled Wealth", text, icon);
@@ -741,7 +778,12 @@ sealed class App : ApplicationContext
             _updateTimer.Dispose();
             _hotkey.Dispose();
             _tray.Visible = false;
+            // NotifyIcon disposes neither its menu nor its icon.
+            var (menu, icon) = (_tray.ContextMenuStrip, _tray.Icon);
             _tray.Dispose();
+            menu?.Dispose();
+            if (icon is not null && !ReferenceEquals(icon, SystemIcons.Application)) icon.Dispose(); // ours, not the shared fallback
+            _http.Dispose();
         }
         base.Dispose(disposing);
     }
