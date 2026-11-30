@@ -119,4 +119,12 @@ public class UploadQueueTests
         Assert.Empty(q.Pending());
         Assert.Equal(2, Directory.GetFiles(q.RejectedDirectory).Length); // one png + json kept
     }
+
+    [Fact]
+    public async Task ALayoutsRefreshTellsA401FromOtherFailures()
+    {
+        var (api, _) = Api(HttpStatusCode.Unauthorized, HttpStatusCode.ServiceUnavailable);
+        Assert.True((await Assert.ThrowsAsync<ScannerException>(() => api.GetLayoutsAsync(null))).Unauthorized); // the caller unlinks
+        Assert.False((await Assert.ThrowsAsync<ScannerException>(() => api.GetLayoutsAsync(null))).Unauthorized);
+    }
 }

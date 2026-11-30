@@ -26,7 +26,11 @@ public static class UploadOutcomeExtensions
     public static bool StopsDrain(this UploadOutcome o) => o is UploadOutcome.Unlinked or UploadOutcome.RetryLater;
 }
 
-public sealed class ScannerException(string message) : Exception(message);
+public sealed class ScannerException(string message) : Exception(message)
+{
+    /// <summary>The server answered 401: the token is unknown or revoked.</summary>
+    public bool Unauthorized { get; init; }
+}
 
 /// <summary>
 /// How a sync went, and per read in the body: null when stored, else why not. On a 429 or 503 the
@@ -109,7 +113,7 @@ public sealed class ScannerApi(HttpClient http, string? token = null)
         if (haveVersion is not null) req.Headers.TryAddWithoutValidation("If-None-Match", $"\"{haveVersion}\"");
         using var res = await http.SendAsync(req, ct);
         if (res.StatusCode == HttpStatusCode.NotModified) return null;
-        if (res.StatusCode == HttpStatusCode.Unauthorized) throw new ScannerException("scanner is not linked");
+        if (res.StatusCode == HttpStatusCode.Unauthorized) throw new ScannerException("scanner is not linked") { Unauthorized = true };
         if (!res.IsSuccessStatusCode) throw new ScannerException(await ErrorText(res, ct));
         var json = await res.Content.ReadAsStringAsync(ct);
         return (json, res.Headers.ETag?.Tag.Trim('"') ?? "");

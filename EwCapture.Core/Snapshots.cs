@@ -65,11 +65,21 @@ public sealed class SnapshotQueue(string dir)
     {
         System.IO.Directory.CreateDirectory(Directory);
         var tab = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(s.Key)))[..8];
-        foreach (var old in System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json")) File.Delete(old);
         var id = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Interlocked.Increment(ref _sequence):D8}-{tab}";
         var tmp = Path.Combine(Directory, id + ".json.tmp");
-        File.WriteAllText(tmp, s.ToJson());
-        File.Move(tmp, Path.Combine(Directory, id + ".json"));
+        try
+        {
+            File.WriteAllText(tmp, s.ToJson());
+            File.Move(tmp, Path.Combine(Directory, id + ".json"));
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+        // The older read of this tab goes only once the newer one is on disk: a write that fails keeps it.
+        foreach (var old in System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json").ToList())
+            if (Path.GetFileNameWithoutExtension(old) != id) File.Delete(old);
         return id;
     }
 
@@ -82,7 +92,17 @@ public sealed class SnapshotQueue(string dir)
     public const int MaxReadsPerSync = 50;
 
     /// <summary>
-    /// Everything waiting, in one request per 50 reads: the server answers each read on its own. A stored
+    /// A request's body stays within this many bytes. The site refuses a body over 64 KB (MAX_BODY_BYTES in the
+    /// worker's routes/stash.ts) with a 413, which refuses every read in it; the rest is headroom.
+    /// </summary>
+    public const int MaxSyncBytes = 56 * 1024;
+
+    // The body goes compact: indented, each [slot, count] pair took some 60 bytes instead of about 11.
+    static readonly JsonSerializerOptions SyncJson = new(CaptureMeta.Json) { WriteIndented = false };
+
+    /// <summary>
+    /// Everything waiting, in one request per 50 reads (fewer when 50 don't fit in <see cref="MaxSyncBytes"/>):
+    /// the server answers each read on its own. A stored
     /// read is deleted, a refused one set aside for good; a refused request (400) sets its reads aside for
     /// one more try (see the class notes); on a failure that isn't the reads' fault they all wait for the
     /// next try. Once a request is stored, reads waiting for their one more try go back in line, for the
@@ -104,12 +124,10 @@ public sealed class SnapshotQueue(string dir)
                 catch (JsonException) { SetAside(id); } // a file we can't read back will never upload
             }
             if (reads.Count == 0) continue; // every one was replaced or unreadable: look again, nothing to send for these
-            var body = JsonSerializer.Serialize(new
-            {
-                reads = reads.Select(r => r.Snap.ToSyncRead()),
-                // Seen notes went with the 2 s timer; the field stays, empty, so every site version parses the body alike.
-                seen = Array.Empty<object>(),
-            }, CaptureMeta.Json);
+            var (body, fit) = SyncBody(reads.Select(r => r.Snap).ToList());
+            // Reads past the size limit stay waiting, for the next request of this drain.
+            bool all = fit == reads.Count;
+            reads = reads.Take(fit).ToList();
             var res = await api.SyncAsync(body, ct);
             if (res.Outcome == UploadOutcome.Rejected)
             {
@@ -125,8 +143,33 @@ public sealed class SnapshotQueue(string dir)
                 else SetAside(reads[i].Id); // refused on its own: the server looked at it, so no retry
             }
             RequeueForRetry();
-            if (ids.Count < MaxReadsPerSync) return (sent, UploadOutcome.Stored, null);
+            if (ids.Count < MaxReadsPerSync && all) return (sent, UploadOutcome.Stored, null);
         }
+    }
+
+    /// <summary>
+    /// The request body for as many of <paramref name="reads"/> (in order) as fit in <see cref="MaxSyncBytes"/>,
+    /// and how many that is: always at least one, so a read too big on its own still gets the server's answer.
+    /// </summary>
+    public static (string Body, int Count) SyncBody(IReadOnlyList<Snapshot> reads)
+    {
+        // {"reads":[a,b],"seen":[]}: the 22 bytes around the reads, then each read and a comma between two.
+        long size = 22;
+        int count = 0;
+        foreach (var r in reads)
+        {
+            long add = JsonSerializer.SerializeToUtf8Bytes(r.ToSyncRead(), SyncJson).Length + (count > 0 ? 1 : 0);
+            if (count > 0 && size + add > MaxSyncBytes) break;
+            size += add;
+            count++;
+        }
+        var body = JsonSerializer.Serialize(new
+        {
+            reads = reads.Take(count).Select(r => r.ToSyncRead()),
+            // Seen notes went with the 2 s timer; the field stays, empty, so every site version parses the body alike.
+            seen = Array.Empty<object>(),
+        }, SyncJson);
+        return (body, count);
     }
 
     /// <summary>

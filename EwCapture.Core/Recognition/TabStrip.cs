@@ -108,6 +108,8 @@ public static class TabStrip
         var words = raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
         // Special tabs end in a small "remove-only" emblem that OCR turns into a stray symbol or letter.
         while (words.Count > 1 && !words[^1].Any(char.IsLetterOrDigit)) words.RemoveAt(words.Count - 1);
+        // Deliberate, though it also drops a typed one ("Currency A" files as "Currency"): OCR reads the emblem as
+        // "O" in two of the test captures, and keeping it would split those tabs in two (see TabStripTests).
         if (words.Count > 1 && words[^1].Length == 1 && !char.IsDigit(words[^1][0])) words.RemoveAt(words.Count - 1);
         var name = string.Join(' ', words).Trim();
         return name.Length > 64 ? name[..64] : name;
