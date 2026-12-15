@@ -54,7 +54,7 @@ jobs:
       # users only in a new build. Fail if this one carries an older runtime than the newest installed.
       - name: Ships the newest runtime
         run: |
-          dotnet --list-sdks
+          echo "sdk: $(dotnet --version)"; cat global.json ../global.json ~/global.json 2>/dev/null || true; env | grep -i "^dotnet\|^msbuild\|^nuget" || true
           want="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(10\.[0-9.]*\) .*/\1/p' | sort -V | tail -1)"
           got="$(jq -r '.runtimeOptions.includedFrameworks[] | select(.name == "Microsoft.NETCore.App") | .version' publish/ew-capture.runtimeconfig.json)"
           echo "runtime: shipped $got, newest installed $want"
