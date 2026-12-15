@@ -52,9 +52,11 @@ jobs:
       - run: dotnet publish EwCapture -c Release -o publish
       # A self-contained app carries its own runtime, so a runtime security fix reaches
       # users only in a new build. Fail if this one carries an older runtime than the newest installed.
+      # global.json keeps the SDK on .NET 10: the runner image also has a .NET 11 SDK, and that
+      # is what built 0.5.5 with runtime 10.0.15 while 10.0.16 was out.
       - name: Ships the newest runtime
         run: |
-          echo "sdk: $(dotnet --version)"; cat global.json ../global.json ~/global.json 2>/dev/null || true; env | grep -i "^dotnet\|^msbuild\|^nuget" || true
+          echo "sdk $(dotnet --version)"
           want="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(10\.[0-9.]*\) .*/\1/p' | sort -V | tail -1)"
           got="$(jq -r '.runtimeOptions.includedFrameworks[] | select(.name == "Microsoft.NETCore.App") | .version' publish/ew-capture.runtimeconfig.json)"
           echo "runtime: shipped $got, newest installed $want"
