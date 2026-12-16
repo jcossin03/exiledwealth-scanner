@@ -13,13 +13,20 @@ in a separate private repository.)
 
 - It reads only when you press the **read key**: Ctrl+Shift+F12 unless you pick
   another (tray menu → Read key). It's a registered hotkey, not a keyboard hook:
-  Windows tells the app about that one key combination and nothing else.
+  Windows tells the app about that one key combination and nothing else. It holds the
+  key only while the game is in front, so it works as usual in your other programs. To
+  know that, it asks Windows which program's window is in front, not what's in it.
 - Each press makes **one** copy of the game window's stash side (`CopyFromScreen`),
   and only while Path of Exile 2 is the window in front. There is no timer: between
   presses it reads nothing. This follows GGG's rule for third-party tools: "Reading
   from the screen or clipboard may only be performed once per manual key press"
   ([developer docs](https://www.pathofexile.com/developer/docs)). Before 0.5.0 it
   checked the screen every 2 s on its own.
+- Press again while a tab is still being read and the new copy waits its turn: go from
+  tab to tab, one press each, without waiting.
+- A small note beside the stash says what each press read, or why it couldn't. It's a
+  window of its own: it never takes focus, clicks go through it to the game, and Windows
+  leaves it out of screen copies. Turn it off, or add a sound, from the tray menu.
 - From that copy, on your PC, it checks the stash is open, works out which tab it
   is by matching item pictures against tab layouts from the game data, and reads
   each stack count by matching digit templates. The tab's name is read with
@@ -65,7 +72,7 @@ Every request carries the app's version in its `User-Agent`.
 In `%LocalAppData%\ExiledWealth`: the device token (`token-exiledwealth.com.bin`,
 encrypted for your Windows user with DPAPI), `log.txt` (up to 1 MB, includes tab
 names), the tab layouts, cached item pictures (`icons/`), reads waiting to upload
-(`snapshots/`), and your read key if you changed it (`read-key.txt`). Unlink from the tray menu or the website to stop it; delete the folder
+(`snapshots/`), and your read key and other tray settings if you changed them (small `.txt` files). Unlink from the tray menu or the website to stop it; delete the folder
 to remove everything.
 
 ## Updates
