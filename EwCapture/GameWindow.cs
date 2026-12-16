@@ -40,6 +40,21 @@ static class GameWindow
     /// <summary>True while a Path of Exile process is up, minimised or not: the updater never restarts then.</summary>
     public static bool GameRunning() => GameProcesses((_, _) => true) is not null;
 
+    /// <summary>True while a Path of Exile window is the one in front. Looks at which program owns it, never at the screen.</summary>
+    public static bool InFront()
+    {
+        Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out var id);
+        if (id == 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById((int)id);
+            return IsGame(p.ProcessName);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException) { return false; } // it just closed
+    }
+
+    static bool IsGame(string processName) => processName.StartsWith("PathOfExile", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// The first game process whose main window <paramref name="pick"/> accepts, as (window, process name), or
     /// null. Every Process from the listing is disposed: hundreds per call otherwise wait for the finalizer.
@@ -50,7 +65,7 @@ static class GameWindow
         try
         {
             foreach (var p in all)
-                if (p.ProcessName is var name && name.StartsWith("PathOfExile", StringComparison.OrdinalIgnoreCase) && pick(p, name))
+                if (p.ProcessName is var name && IsGame(name) && pick(p, name))
                     return (p.MainWindowHandle, name);
             return null;
         }
@@ -78,6 +93,9 @@ static class GameWindow
         return (new Window(hwnd, _cached.Process, new Point(origin.X, origin.Y), width, height), null);
     }
 
+    /// <summary>How much of the window, from its left edge, a read copies: the stash panel.</summary>
+    public static int PanelWidth(Window w) => Math.Min(w.Width, (int)Math.Ceiling(1100 * w.Scale));
+
     /// <summary>
     /// The client area, or with <paramref name="panelOnly"/> only its left part where the
     /// stash panel sits (a third of an ultrawide). Plain screen copy, the way poe2pricer
@@ -85,7 +103,7 @@ static class GameWindow
     /// </summary>
     public static Capture Grab(Window w, bool panelOnly)
     {
-        int width = panelOnly ? Math.Min(w.Width, (int)Math.Ceiling(1100 * w.Scale)) : w.Width;
+        int width = panelOnly ? PanelWidth(w) : w.Width;
         var frame = Copy(w, 0, 0, width, w.Height);
         var screen = Screen.FromHandle(w.Handle);
         var monitor = new MonitorInfo(screen.Bounds.Width, screen.Bounds.Height, Native.GetDpiForWindow(w.Handle) / 96.0);

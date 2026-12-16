@@ -31,6 +31,9 @@ sealed class App : ApplicationContext
     // Opt-in: install a downloaded update by restarting on its own, but only while the game isn't running.
     // Off by default; nobody gets restarted without having asked for it. Remembered as a marker file.
     static string AutoUpdatePath => Path.Combine(DataDir, "auto-update.txt");
+    // Marker files too: in-game notes are on unless the player turns them off, the sound is off unless they turn it on.
+    static string NotesOffPath => Path.Combine(DataDir, "read-notes-off.txt");
+    static string SoundPath => Path.Combine(DataDir, "read-sound.txt");
     // Retries start at 30 s. While the server can't take uploads they stretch toward five minutes, or to
     // what Retry-After asks: an outage must not be met by every scanner knocking twice a minute.
     static readonly TimeSpan RetryMin = TimeSpan.FromSeconds(30), RetryMax = TimeSpan.FromMinutes(5), RetryAfterMax = TimeSpan.FromHours(24);
@@ -44,6 +47,11 @@ sealed class App : ApplicationContext
     // The only trigger for a read: GGG allows a screen read only once per manual key press.
     HotkeyWindow _hotkey;
     ReadKey _readKey;
+    // Windows takes the read key away from every other program while we hold it, so we hold it only in game.
+    readonly ForegroundWatcher _foreground;
+    // What each press read, shown over the game: the tray menu can't be seen from there.
+    readonly ReadNotes _notes = new();
+    readonly ReadNotesWindow _notesWindow;
     // Queues are per server: a read taken while pointed at dev must never reach the live site.
     readonly UploadQueue _queue;
     readonly SnapshotQueue _snapshots;
@@ -55,6 +63,8 @@ sealed class App : ApplicationContext
     readonly ToolStripMenuItem _versionItem = new() { Enabled = false };
     readonly ToolStripMenuItem _updateItem = new();
     readonly ToolStripMenuItem _autoUpdateItem = new("Install updates automatically (when the game is closed)") { CheckOnClick = true, Checked = File.Exists(AutoUpdatePath) };
+    readonly ToolStripMenuItem _notesItem = new("Show what was read in game") { CheckOnClick = true, Checked = !File.Exists(NotesOffPath) };
+    readonly ToolStripMenuItem _soundItem = new("Play a sound after each read") { CheckOnClick = true, Checked = File.Exists(SoundPath) };
     readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 6 * 3_600_000 };
     // Where the update check stands (UpdateState in Core): both update lines in the menu come from it.
     readonly Updater _updater;
@@ -126,9 +136,10 @@ sealed class App : ApplicationContext
             if (_updater.State.Ready is { } v) { Log($"restarting to update to {v}"); _updater.RestartToApply(); return; }
             await CheckUpdates();
         };
-        _tabs = new TabReader(_snapshots, _icons, Log,
-            status => OnUi(() => { _lastRead = status; RefreshMenu(); }),
-            () => OnUi(Queued));
+        _tabs = new TabReader(_snapshots, _icons, Log, () => OnUi(Queued));
+        _notesWindow = new ReadNotesWindow(_notes);
+        _notesItem.CheckedChanged += (_, _) => Remember(NotesOffPath, !_notesItem.Checked, $"in-game notes {(_notesItem.Checked ? "on" : "off")}");
+        _soundItem.CheckedChanged += (_, _) => Remember(SoundPath, _soundItem.Checked, $"read sound {(_soundItem.Checked ? "on" : "off")}");
         _readKeyItem.Click += (_, _) => ChangeReadKey();
         _autoUpdateItem.CheckedChanged += (_, _) =>
         {
@@ -153,6 +164,8 @@ sealed class App : ApplicationContext
             _lastItem,
             new ToolStripSeparator(),
             _readKeyItem,
+            _notesItem,
+            _soundItem,
             // Screenshot tools exist only on dev (ServerProfile.IsDev). The read key takes the screenshots there.
             .. (_server.IsDev ? new ToolStripItem[] { _labelItem, new ToolStripMenuItem("Open queue folder", null, (_, _) => OpenQueueFolder()) } : []),
             new ToolStripMenuItem("Open log", null, (_, _) => OpenLog()),
@@ -193,8 +206,14 @@ sealed class App : ApplicationContext
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
 
+        // After the check above: from here on, the key is ours only while the game is in front.
+        _foreground = new ForegroundWatcher(HoldReadKeyInGame);
+        if (!_foreground.Working) Log("can't tell which window is in front: holding the read key all the time");
+        HoldReadKeyInGame();
+
         _retry.Tick += async (_, _) =>
         {
+            HoldReadKeyInGame(); // in case Windows didn't report a change
             // Retries only: a batch still collecting goes up when the presses stop (the debounce), or
             // at UploadBatch.Max. Backoff and Retry-After hold this through _nextAttempt.
             if (_batch.DrainNow(DateTime.UtcNow, _nextAttempt)) await Drain();
@@ -210,6 +229,32 @@ sealed class App : ApplicationContext
         _ = CheckUpdates();
         RefreshMenu();
         _ = Startup();
+    }
+
+    /// <summary>
+    /// Holds the read key while the game is in front, and gives it back to Windows otherwise. It reads
+    /// nothing: only a press does.
+    /// </summary>
+    void HoldReadKeyInGame()
+    {
+        var had = _hotkey.Registered;
+        if (!_foreground.Working || GameWindow.InFront()) _hotkey.Hold(); else _hotkey.Release();
+        if (_hotkey.Registered == had) return;
+        Log($"read key {_readKey} registered: {_hotkey.Registered}");
+        RefreshMenu();
+        if (!_hotkey.Registered) Problem($"{_readKey} is taken by another program. Pick another read key from the tray menu.");
+    }
+
+    /// <summary>Keeps a tray setting as a marker file: there or not there.</summary>
+    static void Remember(string path, bool present, string logLine)
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            if (present) File.WriteAllText(path, "on"); else File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't remember a setting: {e.Message}"); }
+        Log(logLine);
     }
 
     /// <summary>A small settings file's text, or null when it's missing or unreadable.</summary>
@@ -300,6 +345,7 @@ sealed class App : ApplicationContext
     {
         if (_updater.State.Ready is not { } v) return;
         var waitingFor = GameWindow.GameRunning() ? "the game to close"
+            : _tabs.Busy ? "the last reads to finish"
             : _draining ? "the upload to finish"
             : DialogOpen ? "an Exiled Wealth window to close"
             : _link.Kind == LinkKind.Linking ? "the link to finish"
@@ -392,23 +438,54 @@ sealed class App : ApplicationContext
         // and they go up once it's linked again). One that has never loaded slot maps can't read anything, and
         // a press mid-link waits for the link: say so, and don't copy the screen for nothing.
         if (_link.Kind is LinkKind.Linking || (_link.Kind is LinkKind.Unlinked && !_tabs.Ready))
-        { _lastRead = "Not linked: choose Link to account in the tray menu first"; RefreshMenu(); return; }
-        // The last press is still being read: say so, and don't copy the screen for nothing.
-        if (_tabs.Busy) { _lastRead = "Still reading the last press: press again"; RefreshMenu(); return; }
+        { Problem("Not linked: choose Link to account in the tray menu first"); return; }
+        // A press during a read waits its turn with its own copy. Past a few, don't copy the screen for nothing.
+        if (_tabs.Full) { Problem("Still reading the last presses: press again in a moment"); return; }
         var diagnose = _server.IsDev && _link.Token is not null;
+        GameWindow.Window? window;
         GameWindow.Capture capture;
+        var at = DateTimeOffset.UtcNow;
         try
         {
             // Only ever the game in front, so another window is never read.
-            var (window, problem) = GameWindow.Find(onlyIfInFront: true);
-            if (window is null) { _lastRead = problem!; RefreshMenu(); return; }
+            (window, var problem) = GameWindow.Find(onlyIfInFront: true);
+            if (window is null) { Problem(problem!); return; }
             capture = GameWindow.Grab(window, panelOnly: !diagnose);
             // A copy holds whatever covered the game: keep it only if the game was still in front.
-            if (Native.GetForegroundWindow() != window.Handle) { _lastRead = "The game left the front during the read"; RefreshMenu(); return; }
+            if (Native.GetForegroundWindow() != window.Handle) { Problem("The game left the front during the read"); return; }
         }
-        catch (Exception e) { Log($"read failed: {e}"); return; }
-        _ = _tabs.ReadAsync(capture.Frame);
+        catch (Exception e) { Log($"read failed: {e}"); Problem("Couldn't copy the screen: the log says why"); return; }
+        var note = _notes.Start();
+        ShowNotes(window);
+        _tabs.Read(new Press(capture.Frame, at, (ok, text) => OnUi(() =>
+        {
+            _lastRead = ok ? $"{at.LocalDateTime:HH:mm} {text}" : text;
+            RefreshMenu();
+            _notes.Finish(note, ok, text, DateTime.UtcNow);
+            ShowNotes(window);
+            Sound(ok);
+        })));
         if (diagnose) _ = QueueDiagnostic(capture);
+    }
+
+    /// <summary>A press that read nothing: says why in the menu and, if the game is there to show it over, in game.</summary>
+    void Problem(string text)
+    {
+        _lastRead = text;
+        RefreshMenu();
+        _notes.Problem(text, DateTime.UtcNow);
+        if (GameWindow.Find(onlyIfInFront: true).Window is { } window) ShowNotes(window);
+        Sound(ok: false);
+    }
+
+    void ShowNotes(GameWindow.Window over)
+    {
+        if (_notesItem.Checked) _notesWindow.ShowOver(over);
+    }
+
+    void Sound(bool ok)
+    {
+        if (_soundItem.Checked) (ok ? System.Media.SystemSounds.Asterisk : System.Media.SystemSounds.Exclamation).Play();
     }
 
     /// <summary>The saved read key, or the default when there's none (or it's unreadable).</summary>
@@ -452,6 +529,7 @@ sealed class App : ApplicationContext
                 try { Directory.CreateDirectory(DataDir); File.WriteAllText(ReadKeyPath, key.Store()); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't save the read key: {e.Message}"); }
                 Log($"read key changed to {key}");
+                HoldReadKeyInGame();
                 RefreshMenu();
                 return;
             }
@@ -459,6 +537,7 @@ sealed class App : ApplicationContext
         chosen?.Dispose();
         _hotkey = Register(_readKey);
         if (!_hotkey.Registered) Log($"read key {_readKey} couldn't be registered again");
+        HoldReadKeyInGame();
         RefreshMenu();
     }
 
@@ -776,7 +855,9 @@ sealed class App : ApplicationContext
             _debounce.Dispose();
             _layoutRefresh.Dispose();
             _updateTimer.Dispose();
+            _foreground.Dispose();
             _hotkey.Dispose();
+            _notesWindow.Dispose();
             _tray.Visible = false;
             // NotifyIcon disposes neither its menu nor its icon.
             var (menu, icon) = (_tray.ContextMenuStrip, _tray.Icon);
