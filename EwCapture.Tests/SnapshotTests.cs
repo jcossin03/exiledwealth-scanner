@@ -30,6 +30,16 @@ public class SnapshotTests
     }
 
     [Fact]
+    public void AnOpenSlotsItemIsSentByName()
+    {
+        var read = new TabRead(new TabMatch("Currency", 0.56, 1, -1, 0.11),
+            [new SlotRead(10, "Divine Orb", 2, 0.97), new SlotRead(27, "Scarlet Hide", 3, 0.95, Open: true)], Unnamed: 1);
+        // Through the file it waits in, as a real read goes.
+        var s = JsonSerializer.Deserialize<Snapshot>(Snapshot.From(read, "Currency", "t", "p", T0).ToJson(), CaptureMeta.Json)!;
+        Assert.Contains("\"counts\":[[10,2],[27,3,\"Scarlet Hide\"]]", SnapshotQueue.SyncBody([s]).Body);
+    }
+
+    [Fact]
     public async Task SyncSendsEveryWaitingReadInOneRequestWithAnEmptySeenList()
     {
         var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
