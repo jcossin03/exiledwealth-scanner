@@ -88,9 +88,11 @@ sealed class TabReader
 
         var snap = Snapshot.From(read, name, App.ToolVersion, layouts.Patch, press.At);
         _queue.Enqueue(snap);
-        var summary = $"{label} \"{name}\": {snap.Reads.Length} stacks";
+        // A stack in a free slot that no item picture clearly fitted is left out, and the note says so.
+        var stacks = $"{snap.Reads.Length} stacks" + (read.Unnamed > 0 ? $", {read.Unnamed} not recognised" : "");
+        var summary = $"{label} \"{name}\": {stacks}";
         _log($"read {summary} (score {read.Tab.Score:F2})");
         // Most tabs keep their default name: "Currency: 42 stacks" says it once.
-        return (true, name == label ? $"{label}: {snap.Reads.Length} stacks" : summary);
+        return (true, name == label ? $"{label}: {stacks}" : summary);
     }
 }

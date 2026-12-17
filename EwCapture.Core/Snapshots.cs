@@ -6,7 +6,8 @@ using EwCapture.Core.Recognition;
 namespace EwCapture.Core;
 
 public sealed record SnapshotTab(string Layout, string Name, int Index, double Score);
-public sealed record SnapshotRead(int Slot, string Item, int Count, double Confidence);
+/// <summary>Open: the item was told from its picture, so it's sent by name; elsewhere the slot says what it holds.</summary>
+public sealed record SnapshotRead(int Slot, string Item, int Count, double Confidence, bool Open = false);
 
 /// <summary>One tab's read as POST /api/scanner/snapshots takes it: counts, never pixels.</summary>
 public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Patch, SnapshotTab Tab, SnapshotRead[] Reads)
@@ -16,13 +17,16 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
         // The strip scrolls, so a tab's position in the stash isn't visible: copies are told apart by name.
         new SnapshotTab(read.Tab.Layout, tabName, 0, Math.Round(read.Tab.Score, 3)),
         read.Reads.Where(r => r.Item is not null)
-            .Select(r => new SnapshotRead(r.Slot, r.Item!, r.Count, Math.Round(r.Confidence, 3)))
+            .Select(r => new SnapshotRead(r.Slot, r.Item!, r.Count, Math.Round(r.Confidence, 3), r.Open))
             .ToArray());
 
     public string ToJson() => JsonSerializer.Serialize(this, CaptureMeta.Json);
 
-    /// <summary>The read as POST /api/scanner/sync takes it: counts only, the item being implied by the slot.</summary>
-    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => new[] { r.Slot, r.Count }).ToArray() };
+    /// <summary>
+    /// The read as POST /api/scanner/sync takes it: [slot, count], the item being implied by the slot, or
+    /// [slot, count, item] for an open slot.
+    /// </summary>
+    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => r.Open ? new object[] { r.Slot, r.Count, r.Item } : [r.Slot, r.Count]).ToArray() };
 
     /// <summary>What identifies the tab: a newer read of the same key replaces one still waiting.</summary>
     public string Key => $"{Tab.Layout}|{Tab.Name}";

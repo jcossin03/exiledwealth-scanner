@@ -597,7 +597,7 @@ sealed class App : ApplicationContext
         _layoutsVersion = set.Version;
         _tabs.UseLayouts(set);
         Log($"layouts {set.Version} (patch {set.Patch}): {set.Layouts.Count} tabs");
-        var icons = set.Layouts.Values.SelectMany(l => l.Slots).Select(s => s.Icon).OfType<string>().ToList();
+        var icons = set.Layouts.Values.SelectMany(l => l.Slots).Select(s => s.Icon).Concat((set.Open ?? []).Select(o => o.Icon)).OfType<string>().Distinct().ToList();
         _ = Task.Run(() => _icons.PrefetchAsync(icons));
     }
 

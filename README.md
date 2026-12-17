@@ -27,6 +27,8 @@ in a separate private repository.)
 - A small note beside the stash says what each press read, or why it couldn't. It's a
   window of its own: it never takes focus, clicks go through it to the game, and Windows
   leaves it out of screen copies. Turn it off, or add a sound, from the tray menu.
+- What sits in a free slot (the Currency and Essence tabs have some) is named by comparing it with
+  the items' pictures. When it isn't sure, it leaves that stack out and the note says so.
 - From that copy, on your PC, it checks the stash is open, works out which tab it
   is by matching item pictures against tab layouts from the game data, and reads
   each stack count by matching digit templates. The tab's name is read with
@@ -40,7 +42,7 @@ from GGG's image server (`web.poecdn.com`).
 | When | Request | Contents |
 |---|---|---|
 | Once, when you link | `POST /api/scanner/link` | the code from the website, and this PC's name (so you can tell your PCs apart on the website) |
-| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
+| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
 | At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts |
 | At start and after errors | `GET /api/scanner/whoami` | nothing: checks the link still works |
 | At start and every 6 h | `GET /api/scanner/releases/…` | nothing: checks for updates |
