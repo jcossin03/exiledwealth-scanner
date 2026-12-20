@@ -42,7 +42,8 @@ public class GemReaderTests
 
     /// <summary>
     /// A Gem tab as the game draws it, scrolled so the list starts at `start`: per heading, its level and the
-    /// pictures in its cells, 12 to a row. Headings are flat dark bars, cells dark with darker dividers.
+    /// pictures in its cells, 12 to a row. Headings are flat dark bars, cells dark with darker dividers. A gem is
+    /// "kind", "kind:IV" (its roman numeral drawn at the bottom right) or "kind/covered" (an overlay over its left half).
     /// </summary>
     static Frame Tab(int start, params (int Level, string[] Gems)[] sections)
     {
@@ -66,7 +67,7 @@ public class GemReaderTests
                 {
                     Fill(Left + c * Pitch + 1, y, Left + c * Pitch + Cell + 1, y + Cell, 20); // an empty cell
                     int k = r * 12 + c;
-                    if (k < gems.Length) Draw(f, Pictures[gems[k]], Left + c * Pitch, y);
+                    if (k < gems.Length) Gem(f, gems[k], Left + c * Pitch, y);
                 }
             }
             y += 7;
@@ -75,6 +76,32 @@ public class GemReaderTests
         Fill(0, GemReader.ListBottom + 1, W, H, 40);
         Fill(0, 0, W, GemReader.ListTop, 40);
         return new Frame(W, H, f);
+    }
+
+    static void Gem(byte[] f, string spec, int x0, int y0)
+    {
+        var kind = spec.Split(':', '/')[0];
+        Draw(f, Pictures[kind], x0, y0);
+        void Px(int x, int y, byte v) { int yy = y0 + y; if (yy < 0 || yy > GemReader.ListBottom) return; int d = (yy * W + x0 + x) * 4; f[d] = f[d + 1] = f[d + 2] = v; }
+        if (spec.EndsWith("/covered"))
+            for (int y = 0; y < Cell; y++) for (int x = 0; x < Cell / 2; x++) Px(x, y, (byte)(60 + (x * 7 + y * 3) % 50));
+        if (spec.Split(':') is [_, var numeral])
+        {
+            // The game's numeral: near-white strokes 13 px high, right-aligned, an I 2 px wide, a V 11 px, 2 px apart.
+            for (int y = 38; y < Cell; y++) for (int x = 24; x < Cell; x++) Px(x, y, 30);
+            int right = 58;
+            foreach (var ch in numeral.Reverse())
+            {
+                int w = ch == 'I' ? 2 : 11, left = right - w;
+                for (int y = 0; y < 13; y++)
+                    for (int x = 0; x < w; x++)
+                    {
+                        bool on = ch == 'I' || Math.Abs(x - (w - 1) / 2.0 * y / 12.0) < 1.2 || Math.Abs((w - 1 - x) - (w - 1) / 2.0 * y / 12.0) < 1.2;
+                        if (on) Px(left + x, 44 + y, 240);
+                    }
+                right = left - 2;
+            }
+        }
     }
 
     static void Draw(byte[] f, IconImage icon, int x0, int y0)
@@ -113,14 +140,49 @@ public class GemReaderTests
     }
 
     [Fact]
-    public void TheLastHeadingCountsWhenTheListEndsAboveTheEdge()
+    public void TheLastHeadingCountsWhenTheListEndsAboveTheEdgeAndSupportGemsGoByTheirNumeral()
     {
-        var f = Tab(260, (5, Many("support", 3)), (4, ["support", "skill", "cut"]));
-        var r = Read(f, 5, 4);
+        // Uncut support gems are all filed under "Level 1"; each one's level is its numeral.
+        var f = Tab(260, (3, ["skill", "skill"]), (1, ["cut", "skill", "support:I", "support:II", "support:III", "support:IV", "support:V", "support:V"]));
+        var r = Read(f, 3, 1);
         Assert.NotNull(r);
-        Assert.Equal((4, 5), (r.Low, r.High));
-        Assert.Equal("1 Uncut Skill Gem (Level 4), 1 Uncut Support Gem (Level 4), 3 Uncut Support Gem (Level 5)", Counts(r));
+        Assert.Equal((1, 3), (r.Low, r.High));
+        Assert.Equal("1 Uncut Skill Gem (Level 1), 2 Uncut Skill Gem (Level 3), 1 Uncut Support Gem (Level 1), 1 Uncut Support Gem (Level 2), "
+            + "1 Uncut Support Gem (Level 3), 1 Uncut Support Gem (Level 4), 2 Uncut Support Gem (Level 5)", Counts(r));
         Assert.Equal(1, r.Unnamed); // the cut gem
+    }
+
+    [Fact]
+    public void AHeadingWhoseLastRowOnScreenIsntFullHasEnded()
+    {
+        // Eleven rows fill the list to its edge. Ten full rows and three more gems: the eleventh row isn't full, so
+        // level 20 ends there. Eleven full rows and a few more past the edge: it doesn't.
+        var ends = Read(Tab(260, (20, Many("skill", 123))), 20);
+        Assert.NotNull(ends);
+        Assert.Equal("123 Uncut Skill Gem (Level 20)", Counts(ends));
+        var go = new GemReader(Set(), new Icons(Pictures));
+        var more = Tab(260, (20, Many("skill", 140)));
+        Assert.Null(go.Read(more, go.Headings(more)!, [20]));
+    }
+
+    [Fact]
+    public void AGemSomethingCoversEndsWhatThePressVouchesFor()
+    {
+        // An overlay over a level 18 gem: 18 can't be counted (it would lower the stored count), 20 still is.
+        var f = Tab(260, (20, ["skill"]), (18, ["skill", "skill/covered", "skill"]), (17, ["skill"]));
+        var r = Read(f, 20, 18, 17);
+        Assert.NotNull(r);
+        Assert.Equal((20, 20), (r.Low, r.High));
+        Assert.Equal("1 Uncut Skill Gem (Level 20)", Counts(r));
+    }
+
+    [Fact]
+    public void ASupportGemWhoseNumeralIsUnreadableEndsWhatThePressVouchesFor()
+    {
+        var f = Tab(260, (3, ["skill"]), (1, ["support:I", "support"]));
+        var r = Read(f, 3, 1);
+        Assert.NotNull(r);
+        Assert.Equal((3, 3), (r.Low, r.High));
     }
 
     [Fact]
@@ -173,6 +235,33 @@ public class GemReaderTests
         for (int i = 0; i < plain.Length; i += 4) (plain[i], plain[i + 1], plain[i + 2], plain[i + 3]) = (30, 30, 30, 255);
         Assert.Null(new GemReader(Set(), new Icons(Pictures)).Headings(new Frame(W, H, plain)));
     }
+
+    /// <summary>The owner's presses of 2026-12-20 on the Uncut view, levels as OCR read them, where scanner/fixtures holds them.</summary>
+    [Theory]
+    // The bottom: headings 9, 6, 3 and 1; level 1 ends in a part-filled row; supports I to V by numeral; 9 cut gems.
+    [InlineData("b234dd29", new[] { 9, 6, 3, 1 }, 1, 9, "1 Uncut Skill Gem (Level 1), 2 Uncut Skill Gem (Level 3), 2 Uncut Skill Gem (Level 9), 4 Uncut Support Gem (Level 1), "
+        + "3 Uncut Support Gem (Level 2), 2 Uncut Support Gem (Level 3), 5 Uncut Support Gem (Level 4), 30 Uncut Support Gem (Level 5)", 9)]
+    // The middle, a voice chat overlay over level 11's first gems: 13 and 12 only.
+    [InlineData("3e74e995", new[] { 13, 12, 11, 10, 9, 6, 3 }, 12, 13, "2 Uncut Skill Gem (Level 12), 3 Uncut Skill Gem (Level 13), 4 Uncut Spirit Gem (Level 12), 1 Uncut Spirit Gem (Level 13)", 0)]
+    public void ReadsTheOwnersPresses(string id, int[] levels, int low, int high, string counts, int unnamed)
+    {
+        var dir = Environment.GetEnvironmentVariable("EW_FIXTURES") ?? Path.Combine(ScannerDir(), "fixtures");
+        var file = Directory.Exists(dir) ? Directory.GetFiles(dir, id + "*.png").SingleOrDefault() : null;
+        if (file is null) return; // a capture is game art: not in git, so not in CI
+        var reader = new GemReader(new LayoutSet("v", "p", [], Gems: OwnersGems()), RecognitionTests.CdnIconsFor(Path.Combine(dir, "icons")));
+        var frame = RecognitionTests.LoadFrame(file).NormalisedTo1440();
+        var headings = reader.Headings(frame);
+        Assert.NotNull(headings);
+        Assert.Equal(levels.Length, headings.Count);
+        var r = reader.Read(frame, headings, levels.Select(l => (int?)l).ToList());
+        Assert.NotNull(r);
+        Assert.Equal((low, high), (r.Low, r.High));
+        Assert.Equal(counts, Counts(r));
+        Assert.Equal(unnamed, r.Unnamed);
+    }
+
+    static GemItem[] OwnersGems() => JsonDocument.Parse(File.ReadAllText(Path.Combine(ScannerDir(), "..", "worker", "data", "gems.json"))).RootElement.GetProperty("gems")
+        .EnumerateArray().Select(g => new GemItem(g.GetProperty("item").GetString()!, g.GetProperty("icon").GetString())).ToArray();
 
     /// <summary>The owner's Gem tab, default view (cut and uncut gems), where scanner/fixtures holds it.</summary>
     [Fact]

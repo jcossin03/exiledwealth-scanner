@@ -6,7 +6,8 @@ public sealed record GemHeading(int Top, int Bottom);
 /// <summary>
 /// What one press saw on the Gem tab: how many of each uncut gem, counted under the headings it saw whole, and the
 /// levels those headings span (Low to High; a level between them with no heading holds none). Unnamed: cells holding
-/// a gem no uncut picture clearly fitted (cut gems, mostly), left out.
+/// a gem no uncut picture fitted (cut gems), left out. Uncut support gems are all filed under "Level 1", each with its
+/// own level as a roman numeral: a read whose range reaches level 1 has seen every one of them.
 /// </summary>
 public sealed record GemRead(IReadOnlyList<(string Item, int Count)> Counts, int Low, int High, int Unnamed);
 
@@ -15,8 +16,14 @@ public sealed record GemRead(IReadOnlyList<(string Item, int Count)> Counts, int
 /// scrolls. One press counts the uncut gems under each heading that's on screen whole (the last one is cut off by the
 /// bottom edge unless the list ends above it), named by picture: GGG has one picture per kind (skill, spirit,
 /// support) for every level, so the level comes from the heading, read by the caller (Windows OCR, in the exe).
-/// Geometry measured on a 1.0 capture at 3440x1440 (2026-12-20): headings are 26 px dark bars, a row of cells starts
+/// Geometry measured on 1.0 captures at 3440x1440 (2026-12-20): headings are 26 px dark bars, a row of cells starts
 /// 7 px under one, cells are 60 px on a 64 px pitch from x = 42.
+/// <para>
+/// A press vouches for the headings from the top down and stops at the first it can't: one cut off by the bottom edge,
+/// one whose level wasn't read, or one holding a cell that looks like an uncut gem but not clearly (something drawn
+/// over it, such as a voice chat overlay, which hid two gems in the owner's presses). Counting what's left would lower
+/// the stored count for that level.
+/// </para>
 /// </summary>
 public sealed class GemReader(LayoutSet layouts, IIconSource icons)
 {
@@ -28,6 +35,11 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
     // An uncut gem scored 0.90 to 0.94 on its own picture and at most 0.34 on the others; cut gems and empty cells at
     // most 0.37 on any (2026-12-20). Wide margins: a gem left out is a smaller mistake than one counted as another.
     public const double MinScore = 0.75, MinLead = 0.3;
+    // An uncut gem partly covered scored 0.45 to 0.76 (2026-12-20); a cut gem at most 0.44. From here up, a cell that
+    // isn't clearly a gem makes its heading unsure.
+    public const double Unsure = 0.5;
+    /// <summary>The kind whose level is its numeral, not its heading: all are filed under "Level 1".</summary>
+    public const string SupportKind = "Uncut Support Gem";
     const int Size = 40;
     // The level's roman numeral is drawn across the bottom of the picture: left out of the match.
     const double NumeralFrom = 0.62;
@@ -86,24 +98,35 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
             int top = RowTop(headings[i]), end = i + 1 < headings.Count ? headings[i + 1].Top : ListBottom + 1;
             int rows = 0;
             while (top + rows * Pitch + Cell <= end && (i + 1 < headings.Count || GridRow(gray, f.Width, top + rows * Pitch))) rows++;
-            // Whole when the next heading follows, or when there was room for another row and none is drawn (the list
-            // ends). Otherwise the bottom edge cuts it, and so it is for every heading after.
-            bool whole = i + 1 < headings.Count || (rows > 0 && top + rows * Pitch + Cell <= ListBottom);
+            // Gems fill a heading's rows left to right, so a last row with an empty cell is its last.
+            bool ends = rows > 0 && Enumerable.Range(0, Columns).Any(c => Empty(gray, f.Width, Left + c * Pitch, top + (rows - 1) * Pitch));
+            // Whole when the next heading follows, when its last row on screen isn't full, or when there was room for
+            // another row and none is drawn (the list ends). Otherwise the bottom edge cuts it, and every heading after.
+            bool whole = i + 1 < headings.Count || ends || (rows > 0 && top + rows * Pitch + Cell <= ListBottom);
             if (!whole) break;
             // A level the caller couldn't read, or one out of order, ends what this press can vouch for.
             if (levels[i] is not { } level || (previous is { } p && level >= p)) break;
-            previous = level;
-            (low, high) = (Math.Min(low, level), Math.Max(high, level));
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < Columns; c++)
+            var found = new List<string>();
+            bool unsure = false;
+            int others = 0;
+            for (int r = 0; r < rows && !unsure; r++)
+                for (int c = 0; c < Columns && !unsure; c++)
                 {
                     double x = Left + c * Pitch, y = top + r * Pitch;
                     if (Empty(gray, f.Width, (int)x, (int)y)) continue;
-                    var kind = Name(f, x, y);
-                    var item = kind is null ? null : $"{kind} (Level {level})";
-                    if (item is null || !_known.Contains(item)) { unnamed++; continue; }
-                    counts[item] = counts.GetValueOrDefault(item) + 1;
+                    var (kind, sure) = Name(f, x, y);
+                    if (kind is null) { if (sure) others++; else unsure = true; continue; }
+                    // A support gem's level is its numeral; the others' is the heading's.
+                    int? at = kind == SupportKind ? Numeral(f, (int)x, (int)y) : level;
+                    var item = at is null ? null : $"{kind} (Level {at})";
+                    if (item is null || !_known.Contains(item)) { unsure = true; continue; }
+                    found.Add(item);
                 }
+            if (unsure) break;
+            previous = level;
+            (low, high) = (Math.Min(low, level), Math.Max(high, level));
+            unnamed += others;
+            foreach (var item in found) counts[item] = counts.GetValueOrDefault(item) + 1;
         }
         if (low > high) return null;
         return new GemRead(counts.Select(k => (k.Key, k.Value)).OrderBy(k => k.Key, StringComparer.Ordinal).ToList(), low, high, unnamed);
@@ -112,7 +135,7 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
     /// <summary>A heading's text as OCR gives it ("Level 18", any case and spacing) -> 18; null for anything else.</summary>
     public static int? LevelOf(string? text)
     {
-        var m = System.Text.RegularExpressions.Regex.Match(text ?? "", @"^\s*LEVEL\s*(\d{1,2})\s*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var m = System.Text.RegularExpressions.Regex.Match(text ?? "", @"^\W*LEVEL\s*(\d{1,2})\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return m.Success && int.TryParse(m.Groups[1].Value, out var n) && n is >= 1 and <= 40 ? n : null;
     }
 
@@ -154,8 +177,11 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
         return bright < 8;
     }
 
-    /// <summary>The kind of uncut gem in the cell at (x, y), or null when no picture clearly fits.</summary>
-    string? Name(Frame f, double x, double y)
+    /// <summary>
+    /// The kind of uncut gem in the cell at (x, y). Null with Sure: no uncut gem (a cut one). Null and not Sure: it looks
+    /// like one, but not clearly.
+    /// </summary>
+    (string? Kind, bool Sure) Name(Frame f, double x, double y)
     {
         var pictures = Pictures();
         var scores = new double[pictures.Length];
@@ -168,9 +194,53 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
                     if (pictures[i] is { } p) scores[i] = Math.Max(scores[i], Fit(crop, p));
             }
         var ranked = scores.Select((s, i) => (Score: s, i)).OrderByDescending(r => r.Score).ToArray();
-        if (ranked.Length == 0 || pictures[ranked[0].i] is null) return null;
+        // A picture not downloaded yet can't vouch for anything.
+        if (ranked.Length == 0 || pictures.Contains(null)) return (null, false);
         double next = ranked.Length > 1 ? ranked[1].Score : 0;
-        return ranked[0].Score >= MinScore && ranked[0].Score - next >= MinLead ? _kinds[ranked[0].i].Kind : null;
+        if (ranked[0].Score >= MinScore && ranked[0].Score - next >= MinLead) return (_kinds[ranked[0].i].Kind, true);
+        return (null, ranked[0].Score < Unsure);
+    }
+
+    /// <summary>
+    /// The roman numeral the game draws at a gem's bottom right (its level, I to V for support gems), or null. Its
+    /// strokes are near white: an I a bar 2 px wide and 13 high, a V about 11 px wide (1.0 at 1440p, 2026-12-20).
+    /// </summary>
+    static int? Numeral(Frame f, int x, int y)
+    {
+        const int X0 = 24, X1 = 62, Y0 = 38, Y1 = 60;
+        int w = X1 - X0, h = Y1 - Y0;
+        var white = new bool[w * h];
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++)
+            {
+                int s = ((y + Y0 + yy) * f.Width + x + X0 + xx) * 4;
+                white[yy * w + xx] = Math.Min(f.Bgra[s], Math.Min(f.Bgra[s + 1], f.Bgra[s + 2])) > 185;
+            }
+        var strokes = new List<(int X, bool Narrow)>();
+        var seen = new bool[w * h];
+        var queue = new Queue<int>();
+        for (int start = 0; start < white.Length; start++)
+        {
+            if (!white[start] || seen[start]) continue;
+            int minX = w, maxX = -1, minY = h, maxY = -1;
+            seen[start] = true; queue.Enqueue(start);
+            while (queue.Count > 0)
+            {
+                int at = queue.Dequeue(), cx = at % w, cy = at / w;
+                (minX, maxX, minY, maxY) = (Math.Min(minX, cx), Math.Max(maxX, cx), Math.Min(minY, cy), Math.Max(maxY, cy));
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int nx = cx + dx, ny = cy + dy, n = ny * w + nx;
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= h || !white[n] || seen[n]) continue;
+                        seen[n] = true; queue.Enqueue(n);
+                    }
+            }
+            // Strokes stand most of the numeral's height; specks of light on the gem don't.
+            if (maxY - minY + 1 >= 8) strokes.Add((minX, maxX - minX + 1 <= 3));
+        }
+        var text = string.Concat(strokes.OrderBy(s => s.X).Select(s => s.Narrow ? 'I' : 'V'));
+        return text switch { "I" => 1, "II" => 2, "III" => 3, "IV" => 4, "V" => 5, _ => null };
     }
 
     Picture?[] Pictures()

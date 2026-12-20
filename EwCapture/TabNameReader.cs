@@ -25,22 +25,21 @@ static class TabNameReader
     public static async Task<int?> ReadLevelAsync(Frame frame1440, GemHeading heading)
     {
         if (Engine is null) return null;
-        var text = await RecognizeAsync(frame1440, 42, heading.Top, 260 - 42, heading.Bottom - heading.Top + 1);
-        return GemReader.LevelOf(text);
-    }
-
-    static async Task<string> RecognizeAsync(Frame f, int x0, int y0, int w, int h)
-    {
-        int W = w * Scale, H = h * Scale;
+        // Light small capitals on a dark bar: OCR read a third of them wrong as they are ("20", "vVEL 14", "") and all 23
+        // right as dark on light, contrast stretched, 4x, with a margin (owner's presses, 2026-12-20).
+        const int scale = 4, pad = 24, x0 = 42, w = 260 - x0;
+        int h = heading.Bottom - heading.Top + 1, W = w * scale + 2 * pad, H = h * scale + 2 * pad;
         var px = new byte[W * H * 4];
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++)
+        Array.Fill(px, (byte)255);
+        for (int y = 0; y < h * scale; y++)
+            for (int x = 0; x < w * scale; x++)
             {
-                int s = ((y0 + y / Scale) * f.Width + x0 + x / Scale) * 4, d = (y * W + x) * 4;
-                px[d] = f.Bgra[s]; px[d + 1] = f.Bgra[s + 1]; px[d + 2] = f.Bgra[s + 2]; px[d + 3] = 255;
+                int s = ((heading.Top + y / scale) * frame1440.Width + x0 + x / scale) * 4, d = ((y + pad) * W + x + pad) * 4;
+                double l = frame1440.Bgra[s + 2] * 0.299 + frame1440.Bgra[s + 1] * 0.587 + frame1440.Bgra[s] * 0.114;
+                px[d] = px[d + 1] = px[d + 2] = (byte)Math.Clamp(255 - (l - 20) * 255 / 120, 0, 255);
             }
         using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(CryptographicBuffer.CreateFromByteArray(px), BitmapPixelFormat.Bgra8, W, H, BitmapAlphaMode.Premultiplied);
-        return (await Engine!.RecognizeAsync(bitmap)).Text ?? "";
+        return GemReader.LevelOf((await Engine.RecognizeAsync(bitmap)).Text);
     }
 
     /// <summary>The open tab's name, or null if there's no strip or nothing legible.</summary>
