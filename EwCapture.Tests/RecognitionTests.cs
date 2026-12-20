@@ -71,6 +71,9 @@ public class RecognitionTests
         }
     }
 
+    /// <summary>GGG's pictures as the exe fetches them, cached in `dir` (for other tests on real captures).</summary>
+    internal static IIconSource CdnIconsFor(string dir) => new CdnIcons(dir);
+
     internal static Frame LoadFrame(string png)
     {
         using var bmp = SKBitmap.Decode(png);

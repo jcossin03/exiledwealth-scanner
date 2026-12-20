@@ -23,6 +23,7 @@ sealed class TabReader
     readonly CountReader _counts = CountReader.FromEmbedded();
     LayoutSet? _layouts;
     StashReader? _reader;
+    GemReader? _gems;
     // Presses made while one is being read wait here with their copies, some 6 to 20 MB each.
     readonly PressQueue<Press> _presses;
 
@@ -49,6 +50,7 @@ sealed class TabReader
     {
         _layouts = layouts;
         _reader = new StashReader(layouts, _icons, _counts);
+        _gems = new GemReader(layouts, _icons);
     }
 
     /// <summary>Read a press's copy now, or after the presses before it. False when <see cref="Full"/>.</summary>
@@ -67,20 +69,23 @@ sealed class TabReader
     async Task<(bool Ok, string Text)> ReadTab(Press press)
     {
         // This press's slot maps, even if newer ones arrive while it's read.
-        if (_reader is not { } reader || _layouts is not { } layouts) return (false, "Not ready yet: the tab layouts haven't loaded");
+        if (_reader is not { } reader || _layouts is not { } layouts || _gems is not { } gems) return (false, "Not ready yet: the tab layouts haven't loaded");
         // The pixel work runs off the UI thread, so the tray stays responsive. It reads only the copy this
         // press made. Naming, queueing and the status come back to the caller's thread (the UI thread):
         // TabNamer isn't thread-safe, and SnapshotQueue relies on Enqueue and SyncAsync sharing one thread.
-        var (frame, open, read, uncovered) = await Task.Run(() =>
+        var (frame, open, read, headings, uncovered) = await Task.Run(() =>
         {
             var frame = press.Screen.NormalisedTo1440();
             // The stash-open check looks at the same copy: its underline row sits at 1440p row
             // UnderlineRow, and this frame starts at row 0.
-            if (!TabStrip.StashOpen(frame, top: 0)) return (frame, false, (TabRead?)null, false);
+            if (!TabStrip.StashOpen(frame, top: 0)) return (frame, false, (TabRead?)null, (IReadOnlyList<GemHeading>?)null, false);
             var read = reader.Read(frame);
-            return (frame, true, read, read is not null && TabStrip.StripUncovered(frame));
+            // No fixed tab: perhaps the Gem tab, which lists its gems under level headings.
+            var headings = read is null ? gems.Headings(frame) : null;
+            return (frame, true, read, headings, (read is not null || headings is not null) && TabStrip.StripUncovered(frame));
         });
         if (!open) return (false, "The stash isn't open");
+        if (read is null && headings is not null) return await ReadGems(press, frame, headings, uncovered, gems, layouts);
         if (read is null) return (false, "No special tab recognised on screen");
         var label = layouts.Layouts[read.Tab.Layout].Label;
         var name = _namer.Choose(read.Tab.Layout, label, uncovered, uncovered ? await TabNameReader.ReadAsync(frame) : null);
@@ -94,5 +99,27 @@ sealed class TabReader
         _log($"read {summary} (score {read.Tab.Score:F2})");
         // Most tabs keep their default name: "Currency: 42 stacks" says it once.
         return (true, name == label ? $"{label}: {stacks}" : summary);
+    }
+
+    /// <summary>
+    /// A Gem tab press: each heading's level read off the same copy, then the uncut gems under the headings on screen
+    /// whole. The list scrolls, so a press says which levels it vouches for and the site keeps the rest.
+    /// </summary>
+    async Task<(bool Ok, string Text)> ReadGems(Press press, Frame frame, IReadOnlyList<GemHeading> headings, bool uncovered, GemReader gems, LayoutSet layouts)
+    {
+        const string label = "Gems";
+        var levels = new List<int?>();
+        foreach (var h in headings) levels.Add(await TabNameReader.ReadLevelAsync(frame, h));
+        var read = await Task.Run(() => gems.Read(frame, headings, levels));
+        if (read is null) return (false, "Gems: no level heading was readable whole: scroll a little and press again");
+        var name = _namer.Choose(Snapshot.GemLayout, label, uncovered, uncovered ? await TabNameReader.ReadAsync(frame) : null);
+        if (name is null) return (false, "A tooltip covers the tab name: move the mouse off it and press again");
+
+        var snap = Snapshot.FromGems(read, name, App.ToolVersion, layouts.Patch, press.At);
+        _queue.Enqueue(snap);
+        int counted = read.Counts.Sum(c => c.Count);
+        var range = read.Low == read.High ? $"level {read.Low}" : $"levels {read.Low}-{read.High}";
+        _log($"read Gems \"{name}\": {counted} uncut gems at {range}, {read.Unnamed} other gems");
+        return (true, $"Gems: {counted} uncut at {range}");
     }
 }
