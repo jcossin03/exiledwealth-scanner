@@ -13,6 +13,25 @@ public class SnapshotTests
     static readonly DateTimeOffset T0 = new(2026, 10, 21, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public void AGemTabPressSendsItsGemsByNameAndTheLevelsItSawWhole()
+    {
+        var gems = new GemRead([("Uncut Skill Gem (Level 18)", 16), ("Uncut Spirit Gem (Level 18)", 25)], [18, 19, 20], 9);
+        var s = Snapshot.FromGems(gems, "Gems", "ew-capture 0.5.9", "1.0.0.5.3", T0);
+        var sync = JsonSerializer.Serialize(s.ToSyncRead(), new JsonSerializerOptions(CaptureMeta.Json) { WriteIndented = false });
+        Assert.Contains("\"layout\":\"Gem\"", sync);
+        Assert.Contains("\"counts\":[[0,16,\"Uncut Skill Gem (Level 18)\"],[1,25,\"Uncut Spirit Gem (Level 18)\"]]", sync);
+        Assert.Contains("\"levels\":[18,19,20]", sync);
+        // Presses scrolled to other levels wait side by side; one at the same levels replaces the one waiting.
+        var lower = Snapshot.FromGems(gems with { Levels = [10, 11, 12, 13, 14, 15, 16, 17] }, "Gems", "ew-capture 0.5.9", "1.0.0.5.3", T0);
+        Assert.NotEqual(s.Key, lower.Key);
+        Assert.Equal(s.Key, Snapshot.FromGems(gems with { Counts = [] }, "Gems", "t", "p", T0).Key);
+        Assert.Equal("1-3, 5, 9-10", GemRead.Spans([10, 1, 2, 3, 5, 9]));
+        // Other tabs send no levels.
+        var currency = JsonSerializer.Serialize(Snapshot.From(Read((10, "Divine Orb", 150)), "Currency", "t", "p", T0).ToSyncRead(), CaptureMeta.Json);
+        Assert.DoesNotContain("levels", currency);
+    }
+
+    [Fact]
     public void MatchesTheShapeTheWorkerParses()
     {
         var s = Snapshot.From(Read((10, "Divine Orb", 150), (26, null, 5)), "Currency", "ew-capture 0.2.0", "0.5.5.4.2", T0);

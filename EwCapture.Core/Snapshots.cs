@@ -9,9 +9,20 @@ public sealed record SnapshotTab(string Layout, string Name, int Index, double S
 /// <summary>Open: the item was told from its picture, so it's sent by name; elsewhere the slot says what it holds.</summary>
 public sealed record SnapshotRead(int Slot, string Item, int Count, double Confidence, bool Open = false);
 
-/// <summary>One tab's read as POST /api/scanner/snapshots takes it: counts, never pixels.</summary>
-public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Patch, SnapshotTab Tab, SnapshotRead[] Reads)
+/// <summary>
+/// One tab's read as POST /api/scanner/snapshots takes it: counts, never pixels. Levels: on the Gem tab, the levels the
+/// press saw whole, low and high; the site keeps the others from earlier presses.
+/// </summary>
+public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Patch, SnapshotTab Tab, SnapshotRead[] Reads, int[]? Levels = null)
 {
+    /// <summary>The Gem tab's layout name on the site: no fixed slots, so not one of the layouts.</summary>
+    public const string GemLayout = "Gem";
+
+    /// <summary>A Gem tab press: each gem named, its slot only a position in the list.</summary>
+    public static Snapshot FromGems(GemRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
+        capturedAt, tool, patch, new SnapshotTab(GemLayout, tabName, 0, 1),
+        read.Counts.Select((c, i) => new SnapshotRead(i, c.Item, c.Count, 1, Open: true)).ToArray(), read.Levels.ToArray());
+
     public static Snapshot From(TabRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
         capturedAt, tool, patch,
         // The strip scrolls, so a tab's position in the stash isn't visible: copies are told apart by name.
@@ -26,10 +37,13 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
     /// The read as POST /api/scanner/sync takes it: [slot, count], the item being implied by the slot, or
     /// [slot, count, item] for an open slot.
     /// </summary>
-    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => r.Open ? new object[] { r.Slot, r.Count, r.Item } : [r.Slot, r.Count]).ToArray() };
+    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => r.Open ? new object[] { r.Slot, r.Count, r.Item } : [r.Slot, r.Count]).ToArray(), levels = Levels };
 
-    /// <summary>What identifies the tab: a newer read of the same key replaces one still waiting.</summary>
-    public string Key => $"{Tab.Layout}|{Tab.Name}";
+    /// <summary>
+    /// What identifies the tab: a newer read of the same key replaces one still waiting. Gem tab presses scrolled to
+    /// other levels each say something the others don't, so each range waits on its own (the site adds them up).
+    /// </summary>
+    public string Key => Levels is { } levels ? $"{Tab.Layout}|{Tab.Name}|{GemRead.Spans(levels)}" : $"{Tab.Layout}|{Tab.Name}";
 }
 
 /// <summary>
