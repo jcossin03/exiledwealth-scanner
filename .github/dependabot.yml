@@ -13,3 +13,7 @@ updates:
     schedule: { interval: monthly }
     # Skip versions younger than a week: hijacked releases are usually caught and pulled by then.
     cooldown: { default-days: 7 }
+    groups:
+      # CodeQL's init and analyze steps must be the same version or the scan fails (#21 and #22 each bumped one).
+      codeql:
+        patterns: ["github/codeql-action*"]
