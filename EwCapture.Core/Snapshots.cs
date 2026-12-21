@@ -21,7 +21,7 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
     /// <summary>A Gem tab press: each gem named, its slot only a position in the list.</summary>
     public static Snapshot FromGems(GemRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
         capturedAt, tool, patch, new SnapshotTab(GemLayout, tabName, 0, 1),
-        read.Counts.Select((c, i) => new SnapshotRead(i, c.Item, c.Count, 1, Open: true)).ToArray(), [read.Low, read.High]);
+        read.Counts.Select((c, i) => new SnapshotRead(i, c.Item, c.Count, 1, Open: true)).ToArray(), read.Levels.ToArray());
 
     public static Snapshot From(TabRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
         capturedAt, tool, patch,
@@ -43,7 +43,7 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
     /// What identifies the tab: a newer read of the same key replaces one still waiting. Gem tab presses scrolled to
     /// other levels each say something the others don't, so each range waits on its own (the site adds them up).
     /// </summary>
-    public string Key => Levels is [var low, var high] ? $"{Tab.Layout}|{Tab.Name}|{low}-{high}" : $"{Tab.Layout}|{Tab.Name}";
+    public string Key => Levels is { } levels ? $"{Tab.Layout}|{Tab.Name}|{GemRead.Spans(levels)}" : $"{Tab.Layout}|{Tab.Name}";
 }
 
 /// <summary>

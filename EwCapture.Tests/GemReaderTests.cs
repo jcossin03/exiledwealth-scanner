@@ -166,23 +166,25 @@ public class GemReaderTests
     }
 
     [Fact]
-    public void AGemSomethingCoversEndsWhatThePressVouchesFor()
+    public void AGemSomethingCoversSkipsItsHeadingOnly()
     {
-        // An overlay over a level 18 gem: 18 can't be counted (it would lower the stored count), 20 still is.
+        // An overlay over a level 18 gem: 18 can't be counted (it would lower the stored count); 20 and 17 still are,
+        // and 19 (no heading between 20 and 18) holds none.
         var f = Tab(260, (20, ["skill"]), (18, ["skill", "skill/covered", "skill"]), (17, ["skill"]));
         var r = Read(f, 20, 18, 17);
         Assert.NotNull(r);
-        Assert.Equal((20, 20), (r.Low, r.High));
-        Assert.Equal("1 Uncut Skill Gem (Level 20)", Counts(r));
+        Assert.Equal([17, 19, 20], r.Levels);
+        Assert.Equal("1 Uncut Skill Gem (Level 17), 1 Uncut Skill Gem (Level 20)", Counts(r));
     }
 
     [Fact]
-    public void ASupportGemWhoseNumeralIsUnreadableEndsWhatThePressVouchesFor()
+    public void ASupportGemWhoseNumeralIsUnreadableSkipsLevelOne()
     {
         var f = Tab(260, (3, ["skill"]), (1, ["support:I", "support"]));
         var r = Read(f, 3, 1);
         Assert.NotNull(r);
-        Assert.Equal((3, 3), (r.Low, r.High));
+        Assert.Equal([2, 3], r.Levels);
+        Assert.Equal("1 Uncut Skill Gem (Level 3)", Counts(r));
     }
 
     [Fact]
@@ -197,12 +199,14 @@ public class GemReaderTests
     }
 
     [Fact]
-    public void AHeadingWithAnUnreadableOrOutOfOrderLevelEndsWhatThePressVouchesFor()
+    public void AHeadingWithAnUnreadableOrOutOfOrderLevelIsSkipped()
     {
         var f = Tab(260, (20, ["skill"]), (19, ["skill"]), (18, ["skill"]), (17, ["skill"]));
-        Assert.Equal((19, 20), Read(f, 20, 19, null, 17) is { } a ? (a.Low, a.High) : default);
-        Assert.Equal((20, 20), Read(f, 20, 21, 18, 17) is { } b ? (b.Low, b.High) : default);
-        Assert.Null(Read(f, null, 19, 18, 17));
+        // Neither 18 nor the levels next to an unread heading are vouched for.
+        Assert.Equal([17, 19, 20], Read(f, 20, 19, null, 17)?.Levels);
+        Assert.Equal([17, 18, 20], Read(f, 20, 21, 18, 17)?.Levels);
+        Assert.Equal([17, 18, 19], Read(f, null, 19, 18, 17)?.Levels);
+        Assert.Null(Read(f, null, null, null, null));
     }
 
     [Fact]
@@ -238,12 +242,15 @@ public class GemReaderTests
 
     /// <summary>The owner's presses of 2026-12-20 on the Uncut view, levels as OCR read them, where scanner/fixtures holds them.</summary>
     [Theory]
-    // The bottom: headings 9, 6, 3 and 1; level 1 ends in a part-filled row; supports I to V by numeral; 9 cut gems.
-    [InlineData("b234dd29", new[] { 9, 6, 3, 1 }, 1, 9, "1 Uncut Skill Gem (Level 1), 2 Uncut Skill Gem (Level 3), 2 Uncut Skill Gem (Level 9), 4 Uncut Support Gem (Level 1), "
-        + "3 Uncut Support Gem (Level 2), 2 Uncut Support Gem (Level 3), 5 Uncut Support Gem (Level 4), 30 Uncut Support Gem (Level 5)", 9)]
-    // The middle, a voice chat overlay over level 11's first gems: 13 and 12 only.
-    [InlineData("3e74e995", new[] { 13, 12, 11, 10, 9, 6, 3 }, 12, 13, "2 Uncut Skill Gem (Level 12), 3 Uncut Skill Gem (Level 13), 4 Uncut Spirit Gem (Level 12), 1 Uncut Spirit Gem (Level 13)", 0)]
-    public void ReadsTheOwnersPresses(string id, int[] levels, int low, int high, string counts, int unnamed)
+    // The bottom: headings 9, 6, 3 and 1; level 1 ends in a part-filled row; supports I to V by numeral; two lineage
+    // supports; 7 cut gems.
+    [InlineData("b234dd29", new[] { 9, 6, 3, 1 }, "1-9", "1 Cirel's Cultivation, 1 Kalisa's Crescendo, 1 Uncut Skill Gem (Level 1), "
+        + "2 Uncut Skill Gem (Level 3), 2 Uncut Skill Gem (Level 9), 4 Uncut Support Gem (Level 1), "
+        + "3 Uncut Support Gem (Level 2), 2 Uncut Support Gem (Level 3), 5 Uncut Support Gem (Level 4), 30 Uncut Support Gem (Level 5)", 7)]
+    // The middle, a voice chat overlay over level 11's first gems: 11 skipped, the rest read.
+    [InlineData("3e74e995", new[] { 13, 12, 11, 10, 9, 6, 3 }, "3-10, 12-13", "2 Uncut Skill Gem (Level 10), 2 Uncut Skill Gem (Level 12), "
+        + "3 Uncut Skill Gem (Level 13), 2 Uncut Skill Gem (Level 3), 2 Uncut Skill Gem (Level 9), 4 Uncut Spirit Gem (Level 12), 1 Uncut Spirit Gem (Level 13)", 1)]
+    public void ReadsTheOwnersPresses(string id, int[] levels, string spans, string counts, int unnamed)
     {
         var dir = Environment.GetEnvironmentVariable("EW_FIXTURES") ?? Path.Combine(ScannerDir(), "fixtures");
         var file = Directory.Exists(dir) ? Directory.GetFiles(dir, id + "*.png").SingleOrDefault() : null;
@@ -255,7 +262,7 @@ public class GemReaderTests
         Assert.Equal(levels.Length, headings.Count);
         var r = reader.Read(frame, headings, levels.Select(l => (int?)l).ToList());
         Assert.NotNull(r);
-        Assert.Equal((low, high), (r.Low, r.High));
+        Assert.Equal(spans, GemRead.Spans(r.Levels));
         Assert.Equal(counts, Counts(r));
         Assert.Equal(unnamed, r.Unnamed);
     }

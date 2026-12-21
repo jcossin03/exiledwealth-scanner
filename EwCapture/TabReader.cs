@@ -108,17 +108,28 @@ sealed class TabReader
     async Task<(bool Ok, string Text)> ReadGems(Press press, Frame frame, IReadOnlyList<GemHeading> headings, bool uncovered, GemReader gems, LayoutSet layouts)
     {
         const string label = "Gems";
+        // Downloaded when the layouts arrive; until the uncut ones are, every gem is unsure and the read would vouch for
+        // nothing. (Lineage gems are left out while any of theirs is missing: GemReader.Read.)
+        if ((layouts.Gems ?? []).Any(g => g.Icon is not null && !GemReader.IsLineage(g.Item) && _icons.Get(g.Icon) is null))
+        {
+            _log("read Gems: gem pictures not downloaded yet");
+            return (false, "Gems: still downloading gem pictures: press again in a moment");
+        }
         var levels = new List<int?>();
         foreach (var h in headings) levels.Add(await TabNameReader.ReadLevelAsync(frame, h));
         var read = await Task.Run(() => gems.Read(frame, headings, levels));
-        if (read is null) return (false, "Gems: no level heading was readable whole: scroll a little and press again");
+        if (read is null)
+        {
+            _log($"read Gems: nothing vouched for; headings read as {string.Join(", ", levels.Select(l => l?.ToString() ?? "?"))}");
+            return (false, "Gems: no level heading was readable whole: scroll a little and press again");
+        }
         var name = _namer.Choose(Snapshot.GemLayout, label, uncovered, uncovered ? await TabNameReader.ReadAsync(frame) : null);
         if (name is null) return (false, "A tooltip covers the tab name: move the mouse off it and press again");
 
         var snap = Snapshot.FromGems(read, name, App.ToolVersion, layouts.Patch, press.At);
         _queue.Enqueue(snap);
         int counted = read.Counts.Sum(c => c.Count);
-        var range = read.Low == read.High ? $"level {read.Low}" : $"levels {read.Low}-{read.High}";
+        var range = (read.Levels.Count == 1 ? "level " : "levels ") + GemRead.Spans(read.Levels);
         _log($"read Gems \"{name}\": {counted} uncut gems at {range}, {read.Unnamed} other gems");
         return (true, $"Gems: {counted} uncut at {range}");
     }

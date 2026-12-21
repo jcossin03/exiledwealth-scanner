@@ -4,12 +4,27 @@ namespace EwCapture.Core.Recognition;
 public sealed record GemHeading(int Top, int Bottom);
 
 /// <summary>
-/// What one press saw on the Gem tab: how many of each uncut gem, counted under the headings it saw whole, and the
-/// levels those headings span (Low to High; a level between them with no heading holds none). Unnamed: cells holding
-/// a gem no uncut picture fitted (cut gems), left out. Uncut support gems are all filed under "Level 1", each with its
-/// own level as a roman numeral: a read whose range reaches level 1 has seen every one of them.
+/// What one press saw on the Gem tab: how many of each uncut gem, counted under the headings it vouches for, and the
+/// levels it vouches for, low to high: those headings', and any level between two headings next to each other on
+/// screen (no heading: none of that level). Unnamed: cells holding a gem no picture fitted (cut gems), left out. Uncut
+/// support gems are all filed under "Level 1", each with its own level as a roman numeral, and so are lineage supports:
+/// a read that vouches for level 1 has seen every one of them.
 /// </summary>
-public sealed record GemRead(IReadOnlyList<(string Item, int Count)> Counts, int Low, int High, int Unnamed);
+public sealed record GemRead(IReadOnlyList<(string Item, int Count)> Counts, IReadOnlyList<int> Levels, int Unnamed)
+{
+    public int Low => Levels[0];
+    public int High => Levels[^1];
+
+    /// <summary>Levels as runs, low to high: [1, 2, 3, 5, 9, 10] -> "1-3, 5, 9-10".</summary>
+    public static string Spans(IEnumerable<int> levels)
+    {
+        var runs = new List<string>();
+        foreach (var l in levels.Distinct().Order())
+            if (runs.Count > 0 && runs[^1].Split('-') is var r && int.Parse(r[^1]) == l - 1) runs[^1] = $"{r[0]}-{l}";
+            else runs.Add($"{l}");
+        return string.Join(", ", runs);
+    }
+}
 
 /// <summary>
 /// Reads the Gem tab, which has no fixed slots: gems are listed under "Level N" headings, 12 to a row, and the list
@@ -19,10 +34,11 @@ public sealed record GemRead(IReadOnlyList<(string Item, int Count)> Counts, int
 /// Geometry measured on 1.0 captures at 3440x1440 (2026-12-20): headings are 26 px dark bars, a row of cells starts
 /// 7 px under one, cells are 60 px on a 64 px pitch from x = 42.
 /// <para>
-/// A press vouches for the headings from the top down and stops at the first it can't: one cut off by the bottom edge,
-/// one whose level wasn't read, or one holding a cell that looks like an uncut gem but not clearly (something drawn
-/// over it, such as a voice chat overlay, which hid two gems in the owner's presses). Counting what's left would lower
-/// the stored count for that level.
+/// A press vouches for each heading on screen whole on its own, and skips one it can't: one whose level wasn't read (or
+/// is out of order), or one holding a cell that looks like a gem but not clearly (something drawn over it, such as a
+/// voice chat overlay, which hid two gems in the owner's presses). Counting what's left would lower the stored count
+/// for that level; skipped, it keeps what the site has. The bottom edge cuts off the last heading, unless the list
+/// ends above it, and every one after.
 /// </para>
 /// </summary>
 public sealed class GemReader(LayoutSet layouts, IIconSource icons)
@@ -34,7 +50,12 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
     const int BarX0 = 300, BarX1 = 780, MinBar = 18, MaxBar = 34;
     // An uncut gem scored 0.90 to 0.94 on its own picture and at most 0.34 on the others; cut gems and empty cells at
     // most 0.37 on any (2026-12-20). Wide margins: a gem left out is a smaller mistake than one counted as another.
-    public const double MinScore = 0.75, MinLead = 0.3;
+    // Lineage supports, a picture each: a lineage gem scored 0.93 and 0.94 on its own and at most 0.49 on the others;
+    // cut gems up to 0.58 on some lineage picture, uncut ones up to 0.61 (owner's presses, 2026-12-20). So the lead is
+    // 0.2: an uncut gem's over a lineage picture was down to 0.30.
+    public const double MinScore = 0.75, MinLead = 0.2;
+    // Under this on every lineage picture, a cell that's no gem's clearly is a cut gem.
+    public const double UnsureLineage = 0.65;
     // An uncut gem partly covered scored 0.45 to 0.76 (2026-12-20); a cut gem at most 0.44. From here up, a cell that
     // isn't clearly a gem makes its heading unsure.
     public const double Unsure = 0.5;
@@ -46,11 +67,18 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
 
     sealed record Picture(string Kind, int[] Pixels, float[] Values);
 
-    // One picture per kind: "Uncut Skill Gem (Level 18)" -> "Uncut Skill Gem".
+    // One picture per kind: "Uncut Skill Gem (Level 18)" -> "Uncut Skill Gem". A lineage support ("Arjun's Medal") has
+    // no level: it's its own kind, with its own picture.
     readonly (string Kind, string Icon)[] _kinds = (layouts.Gems ?? []).Where(g => g.Icon is not null)
         .Select(g => (Kind: KindOf(g.Item), Icon: g.Icon!)).DistinctBy(k => k.Kind).ToArray();
     readonly HashSet<string> _known = (layouts.Gems ?? []).Select(g => g.Item).ToHashSet(StringComparer.Ordinal);
     Picture?[]? _pictures;
+    readonly HashSet<string> _lineage = (layouts.Gems ?? []).Select(g => g.Item).Where(IsLineage).ToHashSet(StringComparer.Ordinal);
+    // Matched at the cell's place first, then the best few also a couple of pixels either way.
+    const int Refine = 4;
+
+    /// <summary>A gem whose name has no level: a lineage support.</summary>
+    public static bool IsLineage(string item) => !item.Contains(" (Level ", StringComparison.Ordinal);
 
     /// <summary>"Uncut Skill Gem (Level 18)" -> "Uncut Skill Gem".</summary>
     public static string KindOf(string item)
@@ -84,17 +112,27 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
     }
 
     /// <summary>
-    /// The uncut gems under the headings seen whole. levels[i] is heading i's level as the caller read it (null:
-    /// unreadable). Null when no heading was seen whole with a level, so nothing can be said about any level.
+    /// The gems under the headings it vouches for. levels[i] is heading i's level as the caller read it (null:
+    /// unreadable). Null when it vouches for no level at all.
     /// </summary>
     public GemRead? Read(Frame f, IReadOnlyList<GemHeading> headings, IReadOnlyList<int?> levels)
     {
         var gray = f.Gray();
+        // A lineage gem whose picture isn't here would pass for a cut gem, and the site would take it as gone: until
+        // every one is, lineage gems are left out and the site keeps what it has.
+        var pictures = Pictures();
+        bool allLineage = !_kinds.Where((k, i) => _lineage.Contains(k.Kind) && pictures[i] is null).Any();
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        int unnamed = 0, low = int.MaxValue, high = int.MinValue;
-        int? previous = null;
+        var vouched = new SortedSet<int>();
+        int unnamed = 0;
+        // Each heading's level if read and in order (levels fall down the list); a misread one is skipped.
+        var level = new int?[headings.Count];
+        for (int i = 0, previous = int.MaxValue; i < headings.Count; i++)
+            if (levels[i] is { } l && l < previous) (level[i], previous) = (l, l);
+        int seen = 0; // headings on screen, the cut-off one included: its bar, and so its level, is whole
         for (int i = 0; i < headings.Count; i++)
         {
+            seen = i + 1;
             int top = RowTop(headings[i]), end = i + 1 < headings.Count ? headings[i + 1].Top : ListBottom + 1;
             int rows = 0;
             while (top + rows * Pitch + Cell <= end && (i + 1 < headings.Count || GridRow(gray, f.Width, top + rows * Pitch))) rows++;
@@ -104,8 +142,7 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
             // another row and none is drawn (the list ends). Otherwise the bottom edge cuts it, and every heading after.
             bool whole = i + 1 < headings.Count || ends || (rows > 0 && top + rows * Pitch + Cell <= ListBottom);
             if (!whole) break;
-            // A level the caller couldn't read, or one out of order, ends what this press can vouch for.
-            if (levels[i] is not { } level || (previous is { } p && level >= p)) break;
+            if (level[i] is not { } here) continue;
             var found = new List<string>();
             bool unsure = false;
             int others = 0;
@@ -116,20 +153,24 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
                     if (Empty(gray, f.Width, (int)x, (int)y)) continue;
                     var (kind, sure) = Name(f, x, y);
                     if (kind is null) { if (sure) others++; else unsure = true; continue; }
-                    // A support gem's level is its numeral; the others' is the heading's.
-                    int? at = kind == SupportKind ? Numeral(f, (int)x, (int)y) : level;
-                    var item = at is null ? null : $"{kind} (Level {at})";
+                    if (_lineage.Contains(kind) && !allLineage) { others++; continue; }
+                    // A support gem's level is its numeral; a lineage gem has none; the others' is the heading's.
+                    int? at = kind == SupportKind ? Numeral(f, (int)x, (int)y) : here;
+                    var item = _lineage.Contains(kind) ? kind : at is null ? null : $"{kind} (Level {at})";
                     if (item is null || !_known.Contains(item)) { unsure = true; continue; }
                     found.Add(item);
                 }
-            if (unsure) break;
-            previous = level;
-            (low, high) = (Math.Min(low, level), Math.Max(high, level));
+            if (unsure) continue;
+            vouched.Add(here);
             unnamed += others;
             foreach (var item in found) counts[item] = counts.GetValueOrDefault(item) + 1;
         }
-        if (low > high) return null;
-        return new GemRead(counts.Select(k => (k.Key, k.Value)).OrderBy(k => k.Key, StringComparer.Ordinal).ToList(), low, high, unnamed);
+        // Between two headings next to each other on screen, both read, the levels with no heading hold none.
+        for (int i = 0; i + 1 < seen; i++)
+            if (level[i] is { } upper && level[i + 1] is { } lower)
+                for (int l = lower + 1; l < upper; l++) vouched.Add(l);
+        if (vouched.Count == 0) return null;
+        return new GemRead(counts.Select(k => (k.Key, k.Value)).OrderBy(k => k.Key, StringComparer.Ordinal).ToList(), vouched.ToList(), unnamed);
     }
 
     /// <summary>A heading's text as OCR gives it ("Level 18", any case and spacing) -> 18; null for anything else.</summary>
@@ -184,21 +225,32 @@ public sealed class GemReader(LayoutSet layouts, IIconSource icons)
     (string? Kind, bool Sure) Name(Frame f, double x, double y)
     {
         var pictures = Pictures();
-        var scores = new double[pictures.Length];
+        // An uncut picture not downloaded yet can't vouch for anything (a missing lineage one: see Read).
+        if (pictures.Length == 0 || _kinds.Where((k, i) => !_lineage.Contains(k.Kind) && pictures[i] is null).Any()) return (null, false);
+        var plane = new Plane(f.Width, f.Height, 4, f.Bgra);
+        float[] Crop(int dx, int dy)
+        {
+            var crop = new float[Size * Size * 4];
+            plane.ResampleInto(x + dx, y + dy, Cell, Cell, Size, Size, crop, null);
+            return crop;
+        }
+        var centre = Crop(0, 0);
+        var scores = pictures.Select(p => p is null ? 0 : Fit(centre, p)).ToArray();
+        // The best few at the cell's place, then each of them a couple of pixels either way.
+        var best = scores.Select((s, i) => (s, i)).OrderByDescending(r => r.s).Take(Refine).Select(r => r.i).ToArray();
         for (int dy = -2; dy <= 2; dy++)
             for (int dx = -2; dx <= 2; dx++)
             {
-                var crop = new float[Size * Size * 4];
-                new Plane(f.Width, f.Height, 4, f.Bgra).ResampleInto(x + dx, y + dy, Cell, Cell, Size, Size, crop, null);
-                for (int i = 0; i < pictures.Length; i++)
-                    if (pictures[i] is { } p) scores[i] = Math.Max(scores[i], Fit(crop, p));
+                if (dx == 0 && dy == 0) continue;
+                var crop = Crop(dx, dy);
+                foreach (var i in best) scores[i] = Math.Max(scores[i], Fit(crop, pictures[i]!));
             }
         var ranked = scores.Select((s, i) => (Score: s, i)).OrderByDescending(r => r.Score).ToArray();
-        // A picture not downloaded yet can't vouch for anything.
-        if (ranked.Length == 0 || pictures.Contains(null)) return (null, false);
         double next = ranked.Length > 1 ? ranked[1].Score : 0;
         if (ranked[0].Score >= MinScore && ranked[0].Score - next >= MinLead) return (_kinds[ranked[0].i].Kind, true);
-        return (null, ranked[0].Score < Unsure);
+        // Unclear when an uncut picture or a lineage one comes near; each has its own bar (see UnsureLineage).
+        bool near = ranked.Any(r => r.Score >= (_lineage.Contains(_kinds[r.i].Kind) ? UnsureLineage : Unsure));
+        return (null, !near);
     }
 
     /// <summary>
