@@ -3,42 +3,9 @@ using System.Text.Json;
 namespace EwCapture.Core;
 
 /// <summary>
-/// A waystone or tablet as the game copies it: the text it puts on the clipboard when the player presses
-/// Ctrl+C on one. It's the only place a map's waystone and tablet mods can be read; the site shows them in
-/// the player's sessions. Opt-in (the tray's "Record waystone and tablet copies").
+/// Waystones and tablets read off the screen (ItemTooltip), waiting on disk until the server has them, oldest first.
+/// One small file each. The server calls them item copies: their text is in the format of the game's own Ctrl+C.
 /// </summary>
-public static class ItemCopy
-{
-    /// <summary>The site takes no more; real copies are well under 1,500 characters.</summary>
-    public const int MaxLength = 4000;
-
-    static readonly string[] Classes = ["Item Class: Waystones", "Item Class: Tablet", "Item Class: Waystone", "Item Class: Tablets"];
-
-    /// <summary>
-    /// The text to send when the clipboard holds a waystone or tablet copy (line ends made plain), else null.
-    /// Whatever else was on the clipboard goes no further than this check: it's never kept, logged or sent.
-    /// English clients only: the game writes the copy in the client's language.
-    /// </summary>
-    public static string? Accept(string? clipboard)
-    {
-        if (string.IsNullOrEmpty(clipboard) || clipboard.Length > MaxLength * 2) return null;
-        var lines = clipboard.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(l => l.TrimEnd()).ToList();
-        while (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
-        if (lines.Count < 3 || !Classes.Contains(lines[0]) || !lines[1].StartsWith("Rarity: ", StringComparison.Ordinal)) return null;
-        var text = string.Join('\n', lines);
-        if (text.Length > MaxLength || text.Any(c => c != '\n' && char.IsControl(c))) return null;
-        return text;
-    }
-
-    /// <summary>What an accepted copy is, for the tray and the log: "Waystone (Tier 15)", "Irradiated Tablet".</summary>
-    public static string Label(string accepted)
-    {
-        var head = accepted.Split('\n').TakeWhile(l => l != "--------").ToList();
-        return head.Count > 2 ? head[^1] : "item";
-    }
-}
-
-/// <summary>Copies waiting on disk until the server has them, oldest first. One small file each.</summary>
 public sealed class ItemCopyQueue(string dir)
 {
     sealed record Entry(DateTimeOffset At, string Text);
@@ -119,40 +86,5 @@ public sealed class ItemCopyQueue(string dir)
     void Delete(IEnumerable<string> ids)
     {
         foreach (var id in ids) File.Delete(Path.Combine(Directory, id + ".json"));
-    }
-}
-
-/// <summary>
-/// Whether a clipboard change is read at all, decided before the clipboard is opened. GGG's rule is one
-/// read per manual key press, and the press here is the player's own Ctrl+C in the game: so only with the
-/// option on, on a server that takes copies, with the game in front, when the clipboard was set by the game
-/// (or by nobody Windows can name), and not twice for one copy (Windows may announce a change more than once).
-/// </summary>
-public sealed class ItemCopyGate
-{
-    /// <summary>Changes this close together are one copy.</summary>
-    public static readonly TimeSpan OnePress = TimeSpan.FromMilliseconds(300);
-    /// <summary>The same item again this soon is the same press (or a key held down), not a second item.</summary>
-    public static readonly TimeSpan SameItem = TimeSpan.FromSeconds(2);
-
-    DateTime _lastRead = DateTime.MinValue;
-    (string Text, DateTime At) _lastKept = ("", DateTime.MinValue);
-
-    /// <param name="ownerIsGame">True when the game set the clipboard, false when another program did, null when Windows names no owner.</param>
-    public bool MayRead(bool enabled, bool serverTakesCopies, bool gameInFront, bool? ownerIsGame, DateTime now)
-    {
-        if (!enabled || !serverTakesCopies || !gameInFront || ownerIsGame == false) return false;
-        if (now - _lastRead < OnePress) return false;
-        _lastRead = now;
-        return true;
-    }
-
-    /// <summary>The accepted text when it's a new copy, null when it repeats the one just kept.</summary>
-    public string? Keep(string? accepted, DateTime now)
-    {
-        if (accepted is null) return null;
-        if (accepted == _lastKept.Text && now - _lastKept.At < SameItem) return null;
-        _lastKept = (accepted, now);
-        return accepted;
     }
 }

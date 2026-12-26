@@ -7,7 +7,7 @@ namespace EwCapture.Core;
 
 public sealed record LinkResult(string Token, int DeviceId, string AccountName);
 
-/// <param name="MapItems">This server takes waystone and tablet copies (<see cref="ItemCopy"/>).</param>
+/// <param name="MapItems">This server takes waystones and tablets (<see cref="ItemCopyQueue"/>).</param>
 public sealed record WhoAmI(string AccountName, int DeviceId, string DeviceName, bool MapItems = false);
 
 public enum UploadOutcome
