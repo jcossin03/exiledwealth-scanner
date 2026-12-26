@@ -57,43 +57,56 @@ public sealed class Frame
 internal readonly struct Plane(int width, int height, int channels, byte[] data)
 {
     /// <summary>Resample the source rectangle (sx, sy, sw, sh) to dw x dh.</summary>
+    /// <summary>
+    /// Resample the source rectangle (sx, sy, sw, sh) to dw x dh. Rows are worked out in parallel, each into a
+    /// row buffer of its own: every pixel is the same arithmetic as before, and no frame-sized float buffer.
+    /// </summary>
     public byte[] Resample(double sx, double sy, double sw, double sh, int dw, int dh)
     {
-        var f = new float[dw * dh * channels];
-        ResampleInto(sx, sy, sw, sh, dw, dh, f, null);
-        var o = new byte[f.Length];
-        for (int i = 0; i < f.Length; i++) o[i] = (byte)Math.Clamp(Math.Round(f[i]), 0, 255);
+        var o = new byte[dw * dh * channels];
+        var plane = this; // a struct's `this` can't go into the lambda
+        int rowLength = dw * channels;
+        Parallel.For(0, dh, () => new float[rowLength], (oy, _, row) =>
+        {
+            plane.ResampleRow(sx, sy, sw, sh, dw, dh, oy, row, 0, null);
+            for (int i = 0, d = oy * rowLength; i < rowLength; i++, d++) o[d] = (byte)Math.Clamp(Math.Round(row[i]), 0, 255);
+            return row;
+        }, _ => { });
         return o;
     }
 
     public void ResampleInto(double sx, double sy, double sw, double sh, int dw, int dh, float[] dst, float[]? srcFloat)
     {
+        for (int oy = 0; oy < dh; oy++) ResampleRow(sx, sy, sw, sh, dw, dh, oy, dst, oy * dw * channels, srcFloat);
+    }
+
+    /// <summary>Output row <paramref name="oy"/> into <paramref name="dst"/> from index <paramref name="at"/>.</summary>
+    void ResampleRow(double sx, double sy, double sw, double sh, int dw, int dh, int oy, float[] dst, int at, float[]? srcFloat)
+    {
         double fx = sw / dw, fy = sh / dh;
-        for (int oy = 0; oy < dh; oy++)
+        double y0 = sy + oy * fy, y1 = y0 + fy;
+        for (int ox = 0; ox < dw; ox++)
         {
-            double y0 = sy + oy * fy, y1 = y0 + fy;
-            for (int ox = 0; ox < dw; ox++)
+            double x0 = sx + ox * fx, x1 = x0 + fx;
+            int o = at + ox * channels;
+            for (int c = 0; c < channels; c++) dst[o + c] = 0;
+            double total = 0;
+            for (int yy = (int)Math.Floor(y0); yy < Math.Ceiling(y1); yy++)
             {
-                double x0 = sx + ox * fx, x1 = x0 + fx;
-                for (int c = 0; c < channels; c++) dst[(oy * dw + ox) * channels + c] = 0;
-                double total = 0;
-                for (int yy = (int)Math.Floor(y0); yy < Math.Ceiling(y1); yy++)
+                double wy = Math.Min(y1, yy + 1) - Math.Max(y0, yy);
+                if (wy <= 0 || yy < 0 || yy >= height) continue;
+                for (int xx = (int)Math.Floor(x0); xx < Math.Ceiling(x1); xx++)
                 {
-                    double wy = Math.Min(y1, yy + 1) - Math.Max(y0, yy);
-                    if (wy <= 0 || yy < 0 || yy >= height) continue;
-                    for (int xx = (int)Math.Floor(x0); xx < Math.Ceiling(x1); xx++)
-                    {
-                        double wx = Math.Min(x1, xx + 1) - Math.Max(x0, xx);
-                        if (wx <= 0 || xx < 0 || xx >= width) continue;
-                        double wgt = wx * wy; total += wgt;
-                        int si = (yy * width + xx) * channels;
-                        for (int c = 0; c < channels; c++)
-                            dst[(oy * dw + ox) * channels + c] += (float)(wgt * (srcFloat is null ? data[si + c] : srcFloat[si + c]));
-                    }
+                    double wx = Math.Min(x1, xx + 1) - Math.Max(x0, xx);
+                    if (wx <= 0 || xx < 0 || xx >= width) continue;
+                    double wgt = wx * wy; total += wgt;
+                    int si = (yy * width + xx) * channels;
+                    for (int c = 0; c < channels; c++)
+                        dst[o + c] += (float)(wgt * (srcFloat is null ? data[si + c] : srcFloat[si + c]));
                 }
-                if (total > 0)
-                    for (int c = 0; c < channels; c++) dst[(oy * dw + ox) * channels + c] /= (float)total;
             }
+            if (total > 0)
+                for (int c = 0; c < channels; c++) dst[o + c] /= (float)total;
         }
     }
 }

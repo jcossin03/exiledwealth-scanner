@@ -6,26 +6,44 @@ using EwCapture.Core.Recognition;
 namespace EwCapture.Core;
 
 public sealed record SnapshotTab(string Layout, string Name, int Index, double Score);
-public sealed record SnapshotRead(int Slot, string Item, int Count, double Confidence);
+/// <summary>Open: the item was told from its picture, so it's sent by name; elsewhere the slot says what it holds.</summary>
+public sealed record SnapshotRead(int Slot, string Item, int Count, double Confidence, bool Open = false);
 
-/// <summary>One tab's read as POST /api/scanner/snapshots takes it: counts, never pixels.</summary>
-public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Patch, SnapshotTab Tab, SnapshotRead[] Reads)
+/// <summary>
+/// One tab's read as POST /api/scanner/snapshots takes it: counts, never pixels. Levels: on the Gem tab, the levels the
+/// press saw whole, low and high; the site keeps the others from earlier presses.
+/// </summary>
+public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Patch, SnapshotTab Tab, SnapshotRead[] Reads, int[]? Levels = null)
 {
+    /// <summary>The Gem tab's layout name on the site: no fixed slots, so not one of the layouts.</summary>
+    public const string GemLayout = "Gem";
+
+    /// <summary>A Gem tab press: each gem named, its slot only a position in the list.</summary>
+    public static Snapshot FromGems(GemRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
+        capturedAt, tool, patch, new SnapshotTab(GemLayout, tabName, 0, 1),
+        read.Counts.Select((c, i) => new SnapshotRead(i, c.Item, c.Count, 1, Open: true)).ToArray(), read.Levels.ToArray());
+
     public static Snapshot From(TabRead read, string tabName, string tool, string patch, DateTimeOffset capturedAt) => new(
         capturedAt, tool, patch,
         // The strip scrolls, so a tab's position in the stash isn't visible: copies are told apart by name.
         new SnapshotTab(read.Tab.Layout, tabName, 0, Math.Round(read.Tab.Score, 3)),
         read.Reads.Where(r => r.Item is not null)
-            .Select(r => new SnapshotRead(r.Slot, r.Item!, r.Count, Math.Round(r.Confidence, 3)))
+            .Select(r => new SnapshotRead(r.Slot, r.Item!, r.Count, Math.Round(r.Confidence, 3), r.Open))
             .ToArray());
 
     public string ToJson() => JsonSerializer.Serialize(this, CaptureMeta.Json);
 
-    /// <summary>The read as POST /api/scanner/sync takes it: counts only, the item being implied by the slot.</summary>
-    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => new[] { r.Slot, r.Count }).ToArray() };
+    /// <summary>
+    /// The read as POST /api/scanner/sync takes it: [slot, count], the item being implied by the slot, or
+    /// [slot, count, item] for an open slot.
+    /// </summary>
+    public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => r.Open ? new object[] { r.Slot, r.Count, r.Item } : [r.Slot, r.Count]).ToArray(), levels = Levels };
 
-    /// <summary>What identifies the tab: a newer read of the same key replaces one still waiting.</summary>
-    public string Key => $"{Tab.Layout}|{Tab.Name}";
+    /// <summary>
+    /// What identifies the tab: a newer read of the same key replaces one still waiting. Gem tab presses scrolled to
+    /// other levels each say something the others don't, so each range waits on its own (the site adds them up).
+    /// </summary>
+    public string Key => Levels is { } levels ? $"{Tab.Layout}|{Tab.Name}|{GemRead.Spans(levels)}" : $"{Tab.Layout}|{Tab.Name}";
 }
 
 /// <summary>
@@ -65,11 +83,21 @@ public sealed class SnapshotQueue(string dir)
     {
         System.IO.Directory.CreateDirectory(Directory);
         var tab = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(s.Key)))[..8];
-        foreach (var old in System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json")) File.Delete(old);
         var id = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Interlocked.Increment(ref _sequence):D8}-{tab}";
         var tmp = Path.Combine(Directory, id + ".json.tmp");
-        File.WriteAllText(tmp, s.ToJson());
-        File.Move(tmp, Path.Combine(Directory, id + ".json"));
+        try
+        {
+            File.WriteAllText(tmp, s.ToJson());
+            File.Move(tmp, Path.Combine(Directory, id + ".json"));
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+        // The older read of this tab goes only once the newer one is on disk: a write that fails keeps it.
+        foreach (var old in System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json").ToList())
+            if (Path.GetFileNameWithoutExtension(old) != id) File.Delete(old);
         return id;
     }
 
@@ -82,7 +110,17 @@ public sealed class SnapshotQueue(string dir)
     public const int MaxReadsPerSync = 50;
 
     /// <summary>
-    /// Everything waiting, in one request per 50 reads: the server answers each read on its own. A stored
+    /// A request's body stays within this many bytes. The site refuses a body over 64 KB (MAX_BODY_BYTES in the
+    /// worker's routes/stash.ts) with a 413, which refuses every read in it; the rest is headroom.
+    /// </summary>
+    public const int MaxSyncBytes = 56 * 1024;
+
+    // The body goes compact: indented, each [slot, count] pair took some 60 bytes instead of about 11.
+    static readonly JsonSerializerOptions SyncJson = new(CaptureMeta.Json) { WriteIndented = false };
+
+    /// <summary>
+    /// Everything waiting, in one request per 50 reads (fewer when 50 don't fit in <see cref="MaxSyncBytes"/>):
+    /// the server answers each read on its own. A stored
     /// read is deleted, a refused one set aside for good; a refused request (400) sets its reads aside for
     /// one more try (see the class notes); on a failure that isn't the reads' fault they all wait for the
     /// next try. Once a request is stored, reads waiting for their one more try go back in line, for the
@@ -104,12 +142,10 @@ public sealed class SnapshotQueue(string dir)
                 catch (JsonException) { SetAside(id); } // a file we can't read back will never upload
             }
             if (reads.Count == 0) continue; // every one was replaced or unreadable: look again, nothing to send for these
-            var body = JsonSerializer.Serialize(new
-            {
-                reads = reads.Select(r => r.Snap.ToSyncRead()),
-                // Seen notes went with the 2 s timer; the field stays, empty, so every site version parses the body alike.
-                seen = Array.Empty<object>(),
-            }, CaptureMeta.Json);
+            var (body, fit) = SyncBody(reads.Select(r => r.Snap).ToList());
+            // Reads past the size limit stay waiting, for the next request of this drain.
+            bool all = fit == reads.Count;
+            reads = reads.Take(fit).ToList();
             var res = await api.SyncAsync(body, ct);
             if (res.Outcome == UploadOutcome.Rejected)
             {
@@ -125,8 +161,33 @@ public sealed class SnapshotQueue(string dir)
                 else SetAside(reads[i].Id); // refused on its own: the server looked at it, so no retry
             }
             RequeueForRetry();
-            if (ids.Count < MaxReadsPerSync) return (sent, UploadOutcome.Stored, null);
+            if (ids.Count < MaxReadsPerSync && all) return (sent, UploadOutcome.Stored, null);
         }
+    }
+
+    /// <summary>
+    /// The request body for as many of <paramref name="reads"/> (in order) as fit in <see cref="MaxSyncBytes"/>,
+    /// and how many that is: always at least one, so a read too big on its own still gets the server's answer.
+    /// </summary>
+    public static (string Body, int Count) SyncBody(IReadOnlyList<Snapshot> reads)
+    {
+        // {"reads":[a,b],"seen":[]}: the 22 bytes around the reads, then each read and a comma between two.
+        long size = 22;
+        int count = 0;
+        foreach (var r in reads)
+        {
+            long add = JsonSerializer.SerializeToUtf8Bytes(r.ToSyncRead(), SyncJson).Length + (count > 0 ? 1 : 0);
+            if (count > 0 && size + add > MaxSyncBytes) break;
+            size += add;
+            count++;
+        }
+        var body = JsonSerializer.Serialize(new
+        {
+            reads = reads.Take(count).Select(r => r.ToSyncRead()),
+            // Seen notes went with the 2 s timer; the field stays, empty, so every site version parses the body alike.
+            seen = Array.Empty<object>(),
+        }, SyncJson);
+        return (body, count);
     }
 
     /// <summary>

@@ -84,6 +84,14 @@ sealed class ReadKeyDialog : Form
         DialogResult = DialogResult.OK;
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        // A Label doesn't dispose a Font it was given: the big key font is ours to free.
+        var font = _keyLabel.Font;
+        base.Dispose(disposing);
+        if (disposing) font.Dispose();
+    }
+
     /// <summary>A button that never takes focus, so Enter, Space and Tab reach ProcessCmdKey as keys to record.</summary>
     sealed class NoFocusButton : Button
     {

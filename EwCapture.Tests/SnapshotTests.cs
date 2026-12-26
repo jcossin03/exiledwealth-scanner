@@ -13,6 +13,25 @@ public class SnapshotTests
     static readonly DateTimeOffset T0 = new(2026, 10, 21, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public void AGemTabPressSendsItsGemsByNameAndTheLevelsItSawWhole()
+    {
+        var gems = new GemRead([("Uncut Skill Gem (Level 18)", 16), ("Uncut Spirit Gem (Level 18)", 25)], [18, 19, 20], 9);
+        var s = Snapshot.FromGems(gems, "Gems", "ew-capture 0.5.9", "1.0.0.5.3", T0);
+        var sync = JsonSerializer.Serialize(s.ToSyncRead(), new JsonSerializerOptions(CaptureMeta.Json) { WriteIndented = false });
+        Assert.Contains("\"layout\":\"Gem\"", sync);
+        Assert.Contains("\"counts\":[[0,16,\"Uncut Skill Gem (Level 18)\"],[1,25,\"Uncut Spirit Gem (Level 18)\"]]", sync);
+        Assert.Contains("\"levels\":[18,19,20]", sync);
+        // Presses scrolled to other levels wait side by side; one at the same levels replaces the one waiting.
+        var lower = Snapshot.FromGems(gems with { Levels = [10, 11, 12, 13, 14, 15, 16, 17] }, "Gems", "ew-capture 0.5.9", "1.0.0.5.3", T0);
+        Assert.NotEqual(s.Key, lower.Key);
+        Assert.Equal(s.Key, Snapshot.FromGems(gems with { Counts = [] }, "Gems", "t", "p", T0).Key);
+        Assert.Equal("1-3, 5, 9-10", GemRead.Spans([10, 1, 2, 3, 5, 9]));
+        // Other tabs send no levels.
+        var currency = JsonSerializer.Serialize(Snapshot.From(Read((10, "Divine Orb", 150)), "Currency", "t", "p", T0).ToSyncRead(), CaptureMeta.Json);
+        Assert.DoesNotContain("levels", currency);
+    }
+
+    [Fact]
     public void MatchesTheShapeTheWorkerParses()
     {
         var s = Snapshot.From(Read((10, "Divine Orb", 150), (26, null, 5)), "Currency", "ew-capture 0.2.0", "0.5.5.4.2", T0);
@@ -27,6 +46,16 @@ public class SnapshotTests
         Assert.Equal(10, reads[0].GetProperty("slot").GetInt32());
         Assert.Equal(150, reads[0].GetProperty("count").GetInt32());
         Assert.Equal("Divine Orb", reads[0].GetProperty("item").GetString());
+    }
+
+    [Fact]
+    public void AnOpenSlotsItemIsSentByName()
+    {
+        var read = new TabRead(new TabMatch("Currency", 0.56, 1, -1, 0.11),
+            [new SlotRead(10, "Divine Orb", 2, 0.97), new SlotRead(27, "Scarlet Hide", 3, 0.95, Open: true)], Unnamed: 1);
+        // Through the file it waits in, as a real read goes.
+        var s = JsonSerializer.Deserialize<Snapshot>(Snapshot.From(read, "Currency", "t", "p", T0).ToJson(), CaptureMeta.Json)!;
+        Assert.Contains("\"counts\":[[10,2],[27,3,\"Scarlet Hide\"]]", SnapshotQueue.SyncBody([s]).Body);
     }
 
     [Fact]
@@ -53,13 +82,80 @@ public class SnapshotTests
         Assert.Equal(["B", "A"], reads.Select(r => r.GetProperty("name").GetString()));
         Assert.Equal("Currency", reads[1].GetProperty("layout").GetString());
         Assert.Equal(T0.AddMinutes(1), reads[1].GetProperty("at").GetDateTimeOffset());
-        // Re-serialized, not the raw text: the body is indented, with \r\n on Windows.
         Assert.Equal("[[10,5]]", JsonSerializer.Serialize(reads[1].GetProperty("counts"))); // counts only: no item, no confidence
         Assert.False(reads[1].TryGetProperty("item", out _));
         // No seen notes since reads are key-press only, but the field stays: the site's parser expects an array.
         Assert.Equal(JsonValueKind.Array, body.GetProperty("seen").ValueKind);
         Assert.Equal(0, body.GetProperty("seen").GetArrayLength());
         Assert.Empty(q.Pending());
+    }
+
+    [Fact]
+    public void ANewerReadThatCantBeWrittenKeepsTheOlderOne()
+    {
+        var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
+        var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
+        var first = q.Enqueue(a);
+        // NaN has no JSON form, so writing this newer read of A fails part way.
+        Assert.ThrowsAny<Exception>(() => q.Enqueue(a with { Tab = a.Tab with { Score = double.NaN } }));
+
+        Assert.Equal([first], q.Pending()); // before, the older read was deleted first and the tab lost both
+        Assert.Empty(Directory.GetFiles(q.Directory, "*.tmp"));
+
+        var second = q.Enqueue(a with { CapturedAt = T0.AddMinutes(1) });
+        Assert.Equal([second], q.Pending()); // a newer read that's written still replaces it
+    }
+
+    [Fact]
+    public void TheSyncBodyIsCompact()
+    {
+        var a = Snapshot.From(Read((10, "Divine Orb", 5), (11, "Exalted Orb", 12)), "A", "t", "p", T0);
+        var (body, count) = SnapshotQueue.SyncBody([a, a with { Tab = a.Tab with { Name = "B" } }]);
+
+        Assert.Equal(2, count);
+        Assert.DoesNotContain('\n', body);
+        Assert.DoesNotContain("  ", body);
+        Assert.StartsWith("""{"reads":[{"layout":"Currency","name":"A","index":0,"at":""", body);
+        Assert.EndsWith("""
+            "counts":[[10,5],[11,12]]}],"seen":[]}
+            """, body);
+    }
+
+    [Fact]
+    public async Task ABatchTooBigForTheSitesBodyLimitGoesUpInSeveralRequests()
+    {
+        // 50 full tabs of eight-digit stacks: some 62 KB compact (and over 300 KB indented, as before),
+        // past what the site takes in one body (64 KB, a 413 that refused every read in it).
+        var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
+        var full = Read(Enumerable.Range(0, 87).Select(i => (i, (string?)$"Item {i}", 10_000_000)).ToArray());
+        for (int t = 0; t < 50; t++) q.Enqueue(Snapshot.From(full, $"Tab {t:D2}", "t", "p", T0));
+        var sizes = new List<int>();
+        var names = new List<string>();
+        var api = new ScannerApi(new HttpClient(new Handler(async r =>
+        {
+            var text = await r.Content!.ReadAsStringAsync();
+            sizes.Add(System.Text.Encoding.UTF8.GetByteCount(text));
+            var reads = JsonDocument.Parse(text).RootElement.GetProperty("reads").EnumerateArray().ToList();
+            names.AddRange(reads.Select(x => x.GetProperty("name").GetString()!));
+            return Stored(reads.Count);
+        })) { BaseAddress = new Uri("https://dev.example/") }, "ewd_test");
+
+        Assert.Equal((50, UploadOutcome.Stored, (TimeSpan?)null), await q.SyncAsync(api));
+
+        Assert.True(sizes.Count >= 2, $"one request of {sizes.Sum()} bytes");
+        Assert.All(sizes, s => Assert.InRange(s, 1, SnapshotQueue.MaxSyncBytes));
+        Assert.Equal(Enumerable.Range(0, 50).Select(t => $"Tab {t:D2}"), names); // every read once, oldest first
+        Assert.Empty(q.Pending());
+    }
+
+    [Fact]
+    public void AReadTooBigOnItsOwnStillGoesAlone()
+    {
+        var huge = Snapshot.From(Read(Enumerable.Range(0, 300).Select(i => (i, (string?)$"Item {i}", 10_000_000)).ToArray()),
+            new string('n', 60_000), "t", "p", T0);
+        var (body, count) = SnapshotQueue.SyncBody([huge, huge]);
+        Assert.Equal(1, count);
+        Assert.True(body.Length > SnapshotQueue.MaxSyncBytes);
     }
 
     [Fact]

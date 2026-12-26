@@ -13,13 +13,26 @@ in a separate private repository.)
 
 - It reads only when you press the **read key**: Ctrl+Shift+F12 unless you pick
   another (tray menu → Read key). It's a registered hotkey, not a keyboard hook:
-  Windows tells the app about that one key combination and nothing else.
+  Windows tells the app about that one key combination and nothing else. It holds the
+  key only while the game is in front, so it works as usual in your other programs. To
+  know that, it asks Windows which program's window is in front, not what's in it.
 - Each press makes **one** copy of the game window's stash side (`CopyFromScreen`),
   and only while Path of Exile 2 is the window in front. There is no timer: between
   presses it reads nothing. This follows GGG's rule for third-party tools: "Reading
   from the screen or clipboard may only be performed once per manual key press"
   ([developer docs](https://www.pathofexile.com/developer/docs)). Before 0.5.0 it
   checked the screen every 2 s on its own.
+- Press again while a tab is still being read and the new copy waits its turn: go from
+  tab to tab, one press each, without waiting.
+- A small note beside the stash says what each press read, or why it couldn't. It's a
+  window of its own: it never takes focus, clicks go through it to the game, and Windows
+  leaves it out of screen copies. Turn it off, or add a sound, from the tray menu.
+- What sits in a free slot (the Currency and Essence tabs have some) is named by comparing it with
+  the items' pictures. When it isn't sure, it leaves that stack out and the note says so.
+- The Gem tab has no fixed slots and scrolls, so each gem is named by its picture and counted
+  under the "Level N" headings on screen (levels read with the same OCR). Each press counts the
+  levels it could read in full; scroll and press again for more. A level it can't read cleanly is
+  left as it was.
 - From that copy, on your PC, it checks the stash is open, works out which tab it
   is by matching item pictures against tab layouts from the game data, and reads
   each stack count by matching digit templates. The tab's name is read with
@@ -43,8 +56,8 @@ from GGG's image server (`web.poecdn.com`).
 | When | Request | Contents |
 |---|---|---|
 | Once, when you link | `POST /api/scanner/link` | the code from the website, and this PC's name (so you can tell your PCs apart on the website) |
-| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
-| Item copies waiting, with the reads (only with item copies on) | `POST /api/scanner/items` | for each waystone or tablet you copied: the item's text as the game wrote it, and when you copied it |
+| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
+| Item copies waiting (within 7 s of a copy; only with item copies on) | `POST /api/scanner/items` | for each waystone or tablet you copied: the item's text as the game wrote it, and when you copied it |
 | At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts |
 | At start and after errors | `GET /api/scanner/whoami` | nothing: checks the link still works |
 | At start and every 6 h | `GET /api/scanner/releases/…` | nothing: checks for updates |
@@ -76,9 +89,9 @@ Every request carries the app's version in its `User-Agent`.
 In `%LocalAppData%\ExiledWealth`: the device token (`token-exiledwealth.com.bin`,
 encrypted for your Windows user with DPAPI), `log.txt` (up to 1 MB, includes tab
 names), the tab layouts, cached item pictures (`icons/`), reads waiting to upload
-(`snapshots/`), your read key if you changed it (`read-key.txt`), and, with item
-copies on, a marker file (`item-copies.txt`) and the copies waiting to upload
-(`item-copies/`; turning the option off deletes them). Unlink from the tray menu or the website to stop it; delete the folder
+(`snapshots/`), your read key and other tray settings if you changed them (small `.txt`
+files), and, with item copies on, the copies waiting to upload (`item-copies/`; turning
+the option off deletes them). Unlink from the tray menu or the website to stop it; delete the folder
 to remove everything.
 
 ## Updates

@@ -33,6 +33,11 @@ public class TabStripTests
     [InlineData("  Essence  ®", "Essence")]
     [InlineData("Map Sale", "Map Sale")]
     [InlineData("Fragments X", "Fragments")]
+    // What Windows OCR really returns for two of the captures (0d59b4b0, e74801d1): the tab's emblem read as
+    // a letter "O". Keeping a last single letter would file these tabs under two names, so "Currency A" and
+    // "Currency B" both become "Currency" until a capture shows how to tell a typed letter from the emblem.
+    [InlineData("Expedition O", "Expedition")]
+    [InlineData("Abyss O", "Abyss")]
     [InlineData("2", "2")]
     [InlineData("Breach  2", "Breach 2")]
     public void CleansOcrNames(string raw, string clean) => Assert.Equal(clean, TabStrip.CleanName(raw));

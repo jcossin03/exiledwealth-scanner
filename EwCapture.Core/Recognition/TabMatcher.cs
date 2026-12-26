@@ -44,6 +44,9 @@ public sealed class TabMatcher
 
     const int RankSlots = 12;
 
+    // One comparison crop per thread, reused: SlotScore runs some 3,000 times a press.
+    [ThreadStatic] static float[]? _crop;
+
     /// <summary>Coarse-to-fine offset search around the layout's calibrated offset.</summary>
     (double Score, int Dx, int Dy) Refine(Frame f, float[] gray, Layout layout)
     {
@@ -88,7 +91,7 @@ public sealed class TabMatcher
     {
         double inset = w * 0.08;
         int x0 = (int)(x + inset), y0 = (int)(y + inset), x1 = (int)(x + w - inset), y1 = (int)(y + w - inset);
-        var crop = new float[Size * Size];
+        var crop = _crop ??= new float[Size * Size]; // every pixel is written before it is read
         new Plane(f.Width, f.Height, 1, []).ResampleInto(x0, y0, x1 - x0, y1 - y0, Size, Size, crop, gray);
         double mean = 0;
         for (int i = 0; i < crop.Length; i++) if (r.Mask[i]) mean += crop[i];

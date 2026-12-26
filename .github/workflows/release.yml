@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
@@ -50,6 +50,17 @@ jobs:
 
       # A plain folder for win-x64 (both set in the csproj), not one single-file exe.
       - run: dotnet publish EwCapture -c Release -o publish
+      # A self-contained app carries its own runtime, so a runtime security fix reaches
+      # users only in a new build. Fail if this one carries an older runtime than the newest installed.
+      # global.json keeps the SDK on .NET 10: the runner image also has a .NET 11 SDK, and that
+      # is what built 0.5.5 with runtime 10.0.15 while 10.0.16 was out.
+      - name: Ships the newest runtime
+        run: |
+          echo "sdk $(dotnet --version)"
+          want="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(10\.[0-9.]*\) .*/\1/p' | sort -V | tail -1)"
+          got="$(jq -r '.runtimeOptions.includedFrameworks[] | select(.name == "Microsoft.NETCore.App") | .version' publish/ew-capture.runtimeconfig.json)"
+          echo "runtime: shipped $got, newest installed $want"
+          [ "$got" = "$want" ] || { echo "::error::publish carries runtime $got, not $want"; exit 1; }
       # Velopack leaves these out of the installer, so they go here too: the zip holds
       # exactly the files an install gets, plus Velopack's own.
       - name: Zip
