@@ -127,7 +127,7 @@ public sealed partial class ItemTooltip
         var props = new List<string>();
         var mods = new List<string>();
         string? name = null;
-        bool corrupted = false, footer = false, single = false;
+        bool corrupted = false, footer = false, single = false, nameSeen = false;
         double last = spot.BaseY;
         for (int i = 0; i < slots.Count && !footer; i++)
         {
@@ -151,6 +151,13 @@ public sealed partial class ItemTooltip
                 continue;
             }
             single |= known.Count == 1 && known[0].Kind is (Kind.Name or Kind.Prop or Kind.Mod);
+            if (known.All(r => r.Kind == Kind.Name))
+            {
+                nameSeen = true;
+                name = NameOf(known, rarity);
+                if (name is null) unsure.Add(known[0].Raw);
+                continue;
+            }
             var said = known.Select(r => (r.Kind, r.Text)).Distinct().ToList();
             if (said.Count > 1)
             {
@@ -161,7 +168,7 @@ public sealed partial class ItemTooltip
             }
             switch (said[0].Kind)
             {
-                case Kind.Name: name = said[0].Text; break;
+                case Kind.Name: (name, nameSeen) = (said[0].Text, true); break;
                 case Kind.Prop: props.Add(said[0].Text); break;
                 case Kind.Mod: mods.Add(said[0].Text); break;
                 case Kind.Corrupted: corrupted = true; break;
@@ -170,7 +177,7 @@ public sealed partial class ItemTooltip
         }
         if (!footer) unsure.Add("the end of the tooltip");
         if (rarity is null) unsure.Add("its rarity");
-        if (rarity is "Rare" or "Unique" && name is null) unsure.Add("its name");
+        if (rarity is "Rare" or "Unique" && !nameSeen) unsure.Add("its name");
         if (spot.Waystone && props.Count == 0) unsure.Add("the lines under its name");
         // Every tablet says what it adds to a map and how many uses are left.
         if (!spot.Waystone && !mods.Any(m => m.EndsWith(" remaining", StringComparison.Ordinal))) unsure.Add("its uses");
@@ -178,6 +185,19 @@ public sealed partial class ItemTooltip
         var label = name is null || rarity is not ("Rare" or "Unique") ? spot.Base : $"{name}, {spot.Base}";
         if (unsure.Count > 0) return new(label, null, mods.Count, unsure, true);
         return new(label, Compose(spot, rarity!, name, props, mods, corrupted), mods.Count(m => !IsImplicit(m, mods)), unsure, single);
+    }
+
+    /// <summary>
+    /// The name most recognitions agree on, or null. Names aren't in the game's texts we match to, and recognition can
+    /// put a space inside a word ("MYTH ICAL ANTHEM"), so they're compared by their letters. A rare's is always two
+    /// words, which settles where the space goes.
+    /// </summary>
+    static string? NameOf(List<Row> rows, string? rarity)
+    {
+        var best = rows.GroupBy(r => Key(r.Text)).OrderByDescending(g => g.Count()).ToList();
+        if (best.Count > 1 && best[0].Count() == best[1].Count()) return null;
+        return best[0].Select(r => r.Text).Where(t => rarity != "Rare" || t.Count(c => c == ' ') == 1)
+            .GroupBy(t => t).OrderByDescending(g => g.Count()).FirstOrDefault()?.Key;
     }
 
     // A tablet's first two lines come with its type: "Adds Irradiated to a Map", "10 uses remaining".

@@ -104,6 +104,17 @@ public class ItemTooltipTests
     }
 
     [Fact]
+    public void ANameWithASpaceInsideAWordIsStillTheSameName()
+    {
+        // Read off a real tablet as MYTHICAL ANTHEM, MYTH ANTHEM and MYTH ICAL ANTH EM.
+        Assert.Contains("\nMythical Anthem\nBreach Tablet\n", Read("1b5c2ad4").Text);
+        // Without one two-word reading there's no telling where the space goes; the name is reported once.
+        var read = Read("1b5c2ad4", (_, t) => t.Contains("ANTH") ? "MYTH ICAL ANTHEM" : t);
+        Assert.Null(read.Text);
+        Assert.Equal(["MYTH ICAL ANTHEM"], read.Unsure);
+    }
+
+    [Fact]
     public void ALineOnlyOneRecognitionMadeOutAsksForAnother()
     {
         var read = Read(Tablet, (pass, t) => pass > 0 && t.Contains("SHRINE") ? null : t);
