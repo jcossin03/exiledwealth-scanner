@@ -140,18 +140,18 @@ public sealed class ScannerApi(HttpClient http, string? token = null)
     }
 
     /// <summary>
-    /// The slot layouts, or null when the copy we hold (its version as ETag) is still current.
+    /// The slot layouts, or null when the copy we hold (<paramref name="haveETag"/>, as the server gave it) is still current.
     /// </summary>
-    public async Task<(string Json, string Version)?> GetLayoutsAsync(string? haveVersion, CancellationToken ct = default)
+    public async Task<(string Json, string? ETag)?> GetLayoutsAsync(string? haveETag, CancellationToken ct = default)
     {
         using var req = Authed(HttpMethod.Get, "api/scanner/layouts");
-        if (haveVersion is not null) req.Headers.TryAddWithoutValidation("If-None-Match", $"\"{haveVersion}\"");
+        if (haveETag is not null) req.Headers.TryAddWithoutValidation("If-None-Match", $"\"{haveETag}\"");
         using var res = await http.SendAsync(req, ct);
         if (res.StatusCode == HttpStatusCode.NotModified) return null;
         if (res.StatusCode == HttpStatusCode.Unauthorized) throw new ScannerException("scanner is not linked") { Unauthorized = true };
         if (!res.IsSuccessStatusCode) throw new ScannerException(await ErrorText(res, ct));
         var json = await res.Content.ReadAsStringAsync(ct);
-        return (json, res.Headers.ETag?.Tag.Trim('"') ?? "");
+        return (json, res.Headers.ETag?.Tag.Trim('"'));
     }
 
     async Task<UploadOutcome> Send(HttpRequestMessage req, string what, CancellationToken ct)

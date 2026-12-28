@@ -67,6 +67,8 @@ sealed class TabReader
         (bool Ok, string Text) result;
         try
         {
+            // Scaled once, for the tooltip and the tab alike. Without items the copy is only the stash side.
+            if (press.Items && press.Screen.Height != 1440) press = press with { Screen = await Task.Run(() => press.Screen.NormalisedTo1440(int.MaxValue)) };
             if (await ReadItem(press) is { } item) { press.Done(item.Ok, item.Text); return; }
             result = await ReadTab(press);
         }
@@ -82,9 +84,7 @@ sealed class TabReader
     async Task<(bool Ok, string Text)?> ReadItem(Press press)
     {
         if (!press.Items || _tooltips is not { } tooltips || TabNameReader.Engine is not { } engine) return null;
-        var screen = press.Screen;
-        var frame = screen.Height == 1440 ? screen : await Task.Run(() => screen.Resized((int)Math.Round(screen.Width * 1440.0 / screen.Height), 1440));
-        if (await TooltipReader.ReadAsync(engine, frame, tooltips) is not { } read) return null;
+        if (await TooltipReader.ReadAsync(engine, press.Screen, tooltips) is not { } read) return null;
         if (read.Text is null)
         {
             // Half an item would count as a different one, so it isn't sent.

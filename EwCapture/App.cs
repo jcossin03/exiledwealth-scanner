@@ -76,7 +76,9 @@ sealed class App : ApplicationContext
     // Where the update check stands (UpdateState in Core): both update lines in the menu come from it.
     readonly Updater _updater;
     string _lastRead = "none yet";
-    string? _layoutsVersion;
+    readonly LayoutCache _layoutCache = new(LayoutsPath);
+    LayoutSet? _layouts;
+    string? _layoutsETag; // the server's, for the layouts in use: an hourly check that finds them current downloads nothing
     SynchronizationContext? _ui;
     readonly ScannerApi _api;
     readonly HttpClient _http;
@@ -616,8 +618,8 @@ sealed class App : ApplicationContext
 
     void LoadCachedLayouts()
     {
-        if (_layoutsVersion is not null || !File.Exists(LayoutsPath)) return;
-        try { UseLayouts(LayoutSet.Parse(File.ReadAllText(LayoutsPath))); }
+        if (_layouts is not null) return;
+        try { if (_layoutCache.Load() is { } kept) UseLayouts(kept.Set, kept.ETag); }
         catch (Exception e) when (e is IOException or JsonException) { Log($"cached layouts unreadable: {e.Message}"); }
     }
 
@@ -628,12 +630,16 @@ sealed class App : ApplicationContext
         if (_link.Token is not { } token) return;
         try
         {
-            var fresh = await _api.GetLayoutsAsync(_layoutsVersion);
-            if (fresh is null) return; // ours is current
+            var fresh = await _api.GetLayoutsAsync(_layoutsETag);
+            if (fresh is null)
+            {
+                Log("layouts: unchanged");
+                if (_layouts is { } current) FetchIcons(current); // any picture that failed to download before
+                return;
+            }
             var set = LayoutSet.Parse(fresh.Value.Json);
-            Directory.CreateDirectory(DataDir);
-            await File.WriteAllTextAsync(LayoutsPath, fresh.Value.Json);
-            UseLayouts(set);
+            _layoutCache.Save(fresh.Value.Json, fresh.Value.ETag);
+            UseLayouts(set, fresh.Value.ETag);
         }
         // A 401 says the token was revoked, as one for an upload would: unlink now, not at the next press.
         catch (ScannerException e) when (e.Unauthorized)
@@ -648,11 +654,16 @@ sealed class App : ApplicationContext
         }
     }
 
-    void UseLayouts(LayoutSet set)
+    void UseLayouts(LayoutSet set, string? etag)
     {
-        _layoutsVersion = set.Version;
+        (_layouts, _layoutsETag) = (set, etag);
         _tabs.UseLayouts(set);
         Log($"layouts {set.Version} (patch {set.Patch}): {set.Layouts.Count} tabs");
+        FetchIcons(set);
+    }
+
+    void FetchIcons(LayoutSet set)
+    {
         var icons = set.Layouts.Values.SelectMany(l => l.Slots).Select(s => s.Icon).Concat((set.Open ?? []).Select(o => o.Icon)).Concat((set.Gems ?? []).Select(g => g.Icon)).OfType<string>().Distinct().ToList();
         _ = Task.Run(() => _icons.PrefetchAsync(icons));
     }

@@ -28,7 +28,7 @@ public sealed class Frame
     /// <summary>
     /// The left part of the frame rescaled so the client area is 1440 pixels high,
     /// the height every layout coordinate refers to. The stash panel is anchored
-    /// left, so only that strip is kept.
+    /// left, so only that strip is kept, unless a wider one is asked for (int.MaxValue: all of it).
     /// </summary>
     public Frame NormalisedTo1440(int keepWidthAt1440 = 1100)
     {
@@ -39,10 +39,6 @@ public sealed class Frame
         var src = new Plane(Width, Height, 4, Bgra);
         return new Frame(outW, 1440, src.Resample(0, 0, outW * s, Height, outW, 1440));
     }
-
-    /// <summary>The whole frame resampled to w x h.</summary>
-    public Frame Resized(int w, int h) =>
-        w == Width && h == Height ? this : new Frame(w, h, new Plane(Width, Height, 4, Bgra).Resample(0, 0, Width, Height, w, h));
 
     Frame Crop(int x, int y, int w, int h)
     {
