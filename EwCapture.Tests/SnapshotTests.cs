@@ -21,7 +21,7 @@ public class SnapshotTests
         Assert.Contains("\"layout\":\"Gem\"", sync);
         Assert.Contains("\"counts\":[[0,16,\"Uncut Skill Gem (Level 18)\"],[1,25,\"Uncut Spirit Gem (Level 18)\"]]", sync);
         Assert.Contains("\"levels\":[18,19,20]", sync);
-        // Presses scrolled to other levels wait side by side; one at the same levels replaces the one waiting.
+        // Presses scrolled to other levels can share a request; two at the same levels can't.
         var lower = Snapshot.FromGems(gems with { Levels = [10, 11, 12, 13, 14, 15, 16, 17] }, "Gems", "ew-capture 0.5.9", "1.0.0.5.3", T0);
         Assert.NotEqual(s.Key, lower.Key);
         Assert.Equal(s.Key, Snapshot.FromGems(gems with { Counts = [] }, "Gems", "t", "p", T0).Key);
@@ -63,9 +63,8 @@ public class SnapshotTests
     {
         var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
         var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
-        q.Enqueue(a);
         q.Enqueue(a with { Tab = a.Tab with { Name = "B" } });
-        q.Enqueue(Snapshot.From(Read((10, "Divine Orb", 5)), "A", "t", "p", T0.AddMinutes(1))); // replaces the first read of A
+        q.Enqueue(Snapshot.From(Read((10, "Divine Orb", 5)), "A", "t", "p", T0.AddMinutes(1)));
         var requests = new List<(string Path, JsonElement Body)>();
         var http = new HttpClient(new Handler(async r =>
         {
@@ -91,6 +90,37 @@ public class SnapshotTests
     }
 
     [Fact]
+    public async Task AReadTakenBeforeTheSameTabWasReadAgainGoesUpToo()
+    {
+        var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
+        var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
+        q.Enqueue(a);                                                  // the session's last read
+        q.Enqueue(a with { Tab = a.Tab with { Name = "B" } });
+        q.Enqueue(a with { CapturedAt = T0.AddMinutes(1) });           // End was pressed, then A read again
+        q.Enqueue(a with { Tab = a.Tab with { Name = "C" } });
+        var bodies = new List<JsonElement>();
+
+        Assert.Equal((4, UploadOutcome.Stored, (TimeSpan?)null), await q.SyncAsync(Answering(new([Stored(2), Stored(2)]), bodies)));
+
+        // The site keeps only the newest read of a tab in one request, so A's two go in two, in order.
+        Assert.Equal(["A", "B"], Names([bodies[0]]));
+        Assert.Equal(["A", "C"], Names([bodies[1]]));
+        Assert.Equal(T0, bodies[0].GetProperty("reads")[0].GetProperty("at").GetDateTimeOffset());
+        Assert.Equal(T0.AddMinutes(1), bodies[1].GetProperty("reads")[0].GetProperty("at").GetDateTimeOffset());
+        Assert.Empty(q.Pending());
+    }
+
+    [Fact]
+    public void ATabKeepsItsNewestReadsThroughALongOutage()
+    {
+        var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
+        var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
+        var b = q.Enqueue(a with { Tab = a.Tab with { Name = "B" } });
+        var ids = Enumerable.Range(0, SnapshotQueue.MaxPerTab + 3).Select(i => q.Enqueue(a with { CapturedAt = T0.AddMinutes(i) })).ToList();
+        Assert.Equal([b, .. ids.Skip(3)], q.Pending());
+    }
+
+    [Fact]
     public void ANewerReadThatCantBeWrittenKeepsTheOlderOne()
     {
         var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
@@ -99,11 +129,8 @@ public class SnapshotTests
         // NaN has no JSON form, so writing this newer read of A fails part way.
         Assert.ThrowsAny<Exception>(() => q.Enqueue(a with { Tab = a.Tab with { Score = double.NaN } }));
 
-        Assert.Equal([first], q.Pending()); // before, the older read was deleted first and the tab lost both
+        Assert.Equal([first], q.Pending());
         Assert.Empty(Directory.GetFiles(q.Directory, "*.tmp"));
-
-        var second = q.Enqueue(a with { CapturedAt = T0.AddMinutes(1) });
-        Assert.Equal([second], q.Pending()); // a newer read that's written still replaces it
     }
 
     [Fact]
@@ -221,38 +248,23 @@ public class SnapshotTests
     }
 
     [Fact]
-    public async Task SyncCopesWithAReadReplacedByANewerPressWhileItsRequestIsOut()
+    public async Task AReadTakenWhileARequestIsOutGoesInTheNext()
     {
         var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
         var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
         q.Enqueue(a);
         q.Enqueue(a with { Tab = a.Tab with { Name = "B" } });
-        q.Enqueue(a with { Tab = a.Tab with { Name = "C" } });
-        var responses = new Queue<HttpResponseMessage>([
-            // A is refused, B and C stored. A was replaced meanwhile, so its file is gone.
-            new(HttpStatusCode.OK) { Content = new StringContent("""{"league":"L","reads":[{"error":"too many tabs for one league"},{"tabId":2},{"tabId":3}],"seen":0}""") },
-            new(HttpStatusCode.BadRequest) { Content = new StringContent("""{"error":"bad body"}""") },
-        ]);
-        var newer = 2;
-        var http = new HttpClient(new Handler(_ =>
+        string? newer = null;
+        var refusesA = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"league":"L","reads":[{"error":"too many tabs for one league"},{"tabId":2}],"seen":0}""") };
+        var api = new ScannerApi(new HttpClient(new Handler(_ =>
         {
-            // The player reads tab A again while the request is out: Enqueue replaces A's waiting file.
-            q.Enqueue(a with { CapturedAt = T0.AddMinutes(1), Reads = [new SnapshotRead(10, "Divine Orb", newer++, 0.97)] });
-            return Task.FromResult(responses.Dequeue());
-        })) { BaseAddress = new Uri("https://dev.example/") };
-        var api = new ScannerApi(http, "ewd_test");
+            newer = q.Enqueue(a with { CapturedAt = T0.AddMinutes(1) }); // the player reads A again meanwhile
+            return Task.FromResult(refusesA);
+        })) { BaseAddress = new Uri("https://dev.example/") }, "ewd_test");
 
-        // Per-read refusal: B and C are still deleted (before, setting A aside threw and they were sent again).
-        Assert.Equal((2, UploadOutcome.Stored, (TimeSpan?)null), await q.SyncAsync(api));
-        var waiting = Assert.Single(q.Pending()); // only the newer read of A
-        Assert.Equal(2, JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(Path.Combine(q.Directory, waiting + ".json")), CaptureMeta.Json)!.Reads[0].Count);
-        Assert.False(Directory.Exists(q.RejectedDirectory) && Directory.GetFiles(q.RejectedDirectory).Length > 0);
-
-        // Whole body refused: the same replace during the request sets aside D (for its one more try), and keeps the newest A.
-        q.Enqueue(a with { Tab = a.Tab with { Name = "D" } });
-        Assert.Equal((0, UploadOutcome.Rejected, (TimeSpan?)null), await q.SyncAsync(api));
-        Assert.Single(q.Pending());
-        Assert.Single(Directory.GetFiles(q.WholeRejectedDirectory));
+        Assert.Equal((1, UploadOutcome.Stored, (TimeSpan?)null), await q.SyncAsync(api));
+        Assert.Equal([newer!], q.Pending());
+        Assert.Single(Directory.GetFiles(q.RejectedDirectory)); // only the A the server refused
     }
 
     static ScannerApi Answering(Queue<HttpResponseMessage> responses, List<JsonElement>? bodies = null) =>
@@ -322,7 +334,7 @@ public class SnapshotTests
     }
 
     [Fact]
-    public async Task ARetryGivesWayToANewerReadOfTheSameTab()
+    public async Task ARetryGoesBackInLineBesideANewerReadOfTheSameTab()
     {
         var q = new SnapshotQueue(Directory.CreateTempSubdirectory().FullName);
         var a = Snapshot.From(Read((10, "Divine Orb", 1)), "A", "t", "p", T0);
@@ -341,10 +353,9 @@ public class SnapshotTests
         q.Enqueue(a with { Tab = a.Tab with { Name = "C" } });
         await q.SyncAsync(api);
 
-        // B comes back; the old A doesn't, since the newer read of A goes up anyway (as Enqueue would have had it).
         var waiting = q.Pending().Select(id => JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(Path.Combine(q.Directory, id + ".json")), CaptureMeta.Json)!).ToList();
-        Assert.Equal(["B", "A"], waiting.Select(s => s.Tab.Name));
-        Assert.Equal(T0.AddMinutes(5), waiting[1].CapturedAt);
+        Assert.Equal(["A", "B", "A"], waiting.Select(s => s.Tab.Name));
+        Assert.Equal((T0, T0.AddMinutes(5)), (waiting[0].CapturedAt, waiting[2].CapturedAt));
         Assert.Empty(Directory.GetFiles(q.WholeRejectedDirectory));
     }
 

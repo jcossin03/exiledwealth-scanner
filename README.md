@@ -53,7 +53,7 @@ from GGG's image server (`web.poecdn.com`).
 | When | Request | Contents |
 |---|---|---|
 | Once, when you link | `POST /api/scanner/link` | the code from the website, and this PC's name (so you can tell your PCs apart on the website) |
-| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
+| Reads waiting (5 s after your last press, or about every 10 s while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
 | Waystones and tablets waiting (within 7 s of a read) | `POST /api/scanner/items` | for each one you read: its text (name, type, modifiers, uses), and when you read it |
 | At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts and the game's waystone and tablet texts |
 | At start and after errors | `GET /api/scanner/whoami` | nothing: checks the link still works |

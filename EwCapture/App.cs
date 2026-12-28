@@ -39,6 +39,7 @@ sealed class App : ApplicationContext
     // Retries start at 30 s. While the server can't take uploads they stretch toward five minutes, or to
     // what Retry-After asks: an outage must not be met by every scanner knocking twice a minute.
     static readonly TimeSpan RetryMin = TimeSpan.FromSeconds(30), RetryMax = TimeSpan.FromMinutes(5), RetryAfterMax = TimeSpan.FromHours(24);
+    static readonly TimeSpan ShotsWait = TimeSpan.FromMinutes(1); // the server counts screenshots by the minute
     /// <summary>Set by a server switch: Program starts a fresh copy once this one has let go of its mutex.</summary>
     public static bool RestartRequested { get; private set; }
 
@@ -84,14 +85,17 @@ sealed class App : ApplicationContext
     readonly HttpClient _http;
     readonly System.Windows.Forms.Timer _retry = new() { Interval = (int)RetryMin.TotalMilliseconds };
     DateTime _nextAttempt = DateTime.MinValue;
-    // Reads are sent in batches (UploadBatch decides): a new read waits 30 s for the next press, so reading
-    // ten tabs in a row is one request, not ten, and a long session still goes up every two minutes. The
+    // Reads are sent in batches (UploadBatch decides): a new read waits a few seconds for the next press, so reading
+    // ten tabs in a row is a few requests, not ten, and each tab still shows on the site soon after it's read. The
     // debounce timer wakes us when the presses stop; the retry tick leaves a collecting batch alone.
     readonly UploadBatch _batch = new();
     readonly System.Windows.Forms.Timer _debounce = new() { Interval = (int)UploadBatch.Quiet.TotalMilliseconds };
     // Copies go up on their own, 7 s after the first one waiting: a session being set up on the website counts them
     // as they come. Not sooner: the server takes ten of these requests a minute.
     readonly System.Windows.Forms.Timer _copyTimer = new() { Interval = 7_000 };
+    // Dev's screenshots go up on their own: some 9 MB each and ten a minute at most, they mustn't hold up the reads.
+    bool _sendingShots;
+    DateTime _nextShots = DateTime.MinValue;
     // The last "update ready; waiting for …" line logged, so the retry tick doesn't repeat it.
     string? _updateWaitLogged;
     readonly ToolStripMenuItem _accountItem = new() { Enabled = false };
@@ -230,6 +234,7 @@ sealed class App : ApplicationContext
             // Retries only: a batch still collecting goes up when the presses stop (the debounce), or
             // at UploadBatch.Max. Backoff and Retry-After hold this through _nextAttempt.
             if (_batch.DrainNow(DateTime.UtcNow, _nextAttempt)) await Drain();
+            await DrainShots();
             // Opted in, an update waits for the game to close: this tick notices when it has.
             if (_autoUpdateItem.Checked) ApplyUpdateIfIdle();
         };
@@ -366,7 +371,7 @@ sealed class App : ApplicationContext
         if (_updater.State.Ready is not { } v) return;
         var waitingFor = GameWindow.GameRunning() ? "the game to close"
             : _tabs.Busy ? "the last reads to finish"
-            : _draining ? "the upload to finish"
+            : _draining || _sendingShots ? "the upload to finish"
             : DialogOpen ? "an Exiled Wealth window to close"
             : _link.Kind == LinkKind.Linking ? "the link to finish"
             : null;
@@ -693,7 +698,7 @@ sealed class App : ApplicationContext
         // Anything escaping here would take down the tray app.
         catch (Exception e) { Log($"diagnostic capture failed: {e}"); return; }
         finally { RefreshMenu(); }
-        await Drain();
+        await DrainShots();
     }
 
     /// <param name="copiesOnly">Item copies alone, leaving a batch of reads to go on collecting.</param>
@@ -711,8 +716,8 @@ sealed class App : ApplicationContext
                 _batch.Taken();
                 _debounce.Stop();
             }
-            int pending = _server.IsDev && !copiesOnly ? _queue.Pending().Count : 0, reads = copiesOnly ? 0 : _snapshots.Pending().Count, copies = _copies.Pending().Count;
-            if (pending + reads + copies == 0) return;
+            int reads = copiesOnly ? 0 : _snapshots.Pending().Count, copies = _copies.Pending().Count;
+            if (reads + copies == 0) return;
             var outcome = UploadOutcome.Stored;
             TimeSpan? retryAfter = null;
             if (reads > 0)
@@ -730,13 +735,6 @@ sealed class App : ApplicationContext
                 if (how.StopsDrain()) { outcome = how; retryAfter = wait; }
                 if (notTaken) ServerTakesCopies(false);
             }
-            // Dev's screenshots: not after a 401 or 429 in this drain, and their own 401 or 429 counts like the sync's.
-            if (pending > 0 && !outcome.StopsDrain())
-            {
-                var (sent, shots) = await _queue.DrainAsync(_api);
-                Log($"drain: {sent} of {pending} uploaded, {_queue.Pending().Count} still waiting ({shots})");
-                if (shots.StopsDrain()) outcome = shots;
-            }
             switch (outcome)
             {
                 case UploadOutcome.Unlinked: Link(new LinkEvent.Refused(token)); break; // the 401 said so; no second request to ask
@@ -749,10 +747,37 @@ sealed class App : ApplicationContext
         finally
         {
             _draining = false;
+            // Reads queued during the request: their wait may have run out while it was busy.
+            if (_batch.Collecting) { _debounce.Stop(); _debounce.Start(); }
             RefreshMenu();
         }
         // A start-up that couldn't reach the server: this upload got through, so finish its check now.
         if (synced && _link.NeedsAccountCheck && await CheckAccount()) await LoadLayouts();
+    }
+
+    /// <summary>
+    /// Dev only: sends the waiting screenshots, with a wait of their own when the server has had enough of them.
+    /// </summary>
+    async Task DrainShots()
+    {
+        if (!_server.IsDev || _sendingShots || _link.Token is not { } token || DateTime.UtcNow < _nextShots) return;
+        int pending = _queue.Pending().Count;
+        if (pending == 0) return;
+        _sendingShots = true;
+        try
+        {
+            var (sent, outcome) = await _queue.DrainAsync(_api);
+            Log($"screenshots: {sent} of {pending} uploaded, {_queue.Pending().Count} still waiting ({outcome})");
+            if (outcome == UploadOutcome.Unlinked) Link(new LinkEvent.Refused(token));
+            else if (outcome == UploadOutcome.RetryLater) _nextShots = DateTime.UtcNow + ShotsWait;
+        }
+        // Anything escaping here would take down the tray app; the next tick tries again.
+        catch (Exception e) { Log($"sending screenshots failed: {e}"); }
+        finally
+        {
+            _sendingShots = false;
+            RefreshMenu();
+        }
     }
 
     async Task LinkOrUnlink()
@@ -822,7 +847,8 @@ sealed class App : ApplicationContext
         var wait = retryAfter ?? TimeSpan.FromMilliseconds(Math.Min(_retry.Interval * 2, RetryMax.TotalMilliseconds));
         if (wait < RetryMin) wait = RetryMin;
         if (wait > RetryAfterMax) wait = RetryAfterMax;
-        _retry.Interval = (int)Math.Min(wait.TotalMilliseconds, RetryMax.TotalMilliseconds);
+        // Half a second past the wait: a tick just before its end would leave everything for the tick after.
+        _retry.Interval = (int)Math.Min(wait.TotalMilliseconds, RetryMax.TotalMilliseconds) + 500;
         _nextAttempt = DateTime.UtcNow + wait;
         Log($"server can't take uploads right now: next try in {(int)wait.TotalSeconds} s");
     }
