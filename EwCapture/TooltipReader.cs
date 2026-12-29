@@ -22,11 +22,17 @@ static class TooltipReader
         if (maps.Find(window, frame1440.Width) is not { } spot) return null;
         Task<IReadOnlyList<TextLine>> Pass(int scale, bool luma) => Recognise(engine, frame1440, spot.X, spot.Y, spot.W, spot.H, scale, luma);
         var passes = new List<IReadOnlyList<TextLine>> { window, await Pass(2, false), await Pass(3, false) };
-        var read = maps.Read(spot, passes);
+        if (spot.Left)
+        {
+            // The map's name is across the window from this list, and grey: brightness reads it best.
+            int x = Math.Max(0, frame1440.Width - 800);
+            foreach (var (scale, luma) in new[] { (1, true), (2, true), (3, true) }) passes.Add(await Recognise(engine, frame1440, x, 0, frame1440.Width - x, 120, scale, luma));
+        }
+        var read = maps.Read(spot, passes, frame1440);
         if (read.Unsure.Count == 0) return read;
         // By brightness as well: that settles most of what's unsure on a smaller screen.
         passes.AddRange([await Pass(2, true), await Pass(3, true)]);
-        return maps.Read(spot, passes);
+        return maps.Read(spot, passes, frame1440);
     }
 
     /// <summary>The tooltip, or null when there's none.</summary>

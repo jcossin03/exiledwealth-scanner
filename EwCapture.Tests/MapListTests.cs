@@ -4,7 +4,7 @@ using EwCapture.Core.Recognition;
 namespace EwCapture.Tests;
 
 /// <summary>
-/// Map mod lists (Tab) as Windows' OCR read them off real screenshots of two maps (map-lists.json: each line's text and
+/// Map mod lists (Tab) as Windows' OCR read them off real screenshots of three maps, one of them on a controller's pause menu (map-lists.json: each line's text and
 /// box; the server's city is replaced), checked against the lists copied out by eye. The screenshots hold game art, so they aren't in the repository.
 /// </summary>
 public class MapListTests
@@ -18,7 +18,7 @@ public class MapListTests
     public static TheoryData<string> Captures => [.. Samples.Keys];
 
     const int Width = 3440;
-    const string Slick = "3dfd8c45", VaalCity = "468b2bb1", Finished = "615020ec";
+    const string Slick = "3dfd8c45", VaalCity = "468b2bb1", Finished = "615020ec", Paused = "296662b6";
 
     /// <summary>A sample's recognitions, with every line passed through <paramref name="change"/> (null drops it).</summary>
     static List<IReadOnlyList<TextLine>> Passes(string capture, Func<int, string, string?>? change = null) =>
@@ -26,11 +26,11 @@ public class MapListTests
             .Select(l => new TextLine(l[0].GetString()!, l[1].GetDouble(), l[2].GetDouble(), l[3].GetDouble(), l[4].GetDouble()))
             .Select(l => (Line: l, Text: change is null ? l.Text : change(i, l.Text))).Where(l => l.Text is not null).Select(l => l.Line with { Text = l.Text! })])];
 
-    static MapListRead Read(string capture, Func<int, string, string?>? change = null)
+    static MapListRead Read(string capture, Func<int, string, string?>? change = null, Frame? frame = null)
     {
         var spot = Maps.Find(Passes(capture)[0], Width);
         Assert.NotNull(spot);
-        return Maps.Read(spot, Passes(capture, change));
+        return Maps.Read(spot, Passes(capture, change), frame);
     }
 
     [Theory, MemberData(nameof(Captures))]
@@ -64,6 +64,37 @@ public class MapListTests
         var read = Read(Slick, (_, t) => t.StartsWith(start) ? null : t);
         Assert.Single(read.Unsure);
         Assert.Equal(28, read.Mods.Count);
+    }
+
+    [Fact]
+    public void ThePauseMenusListNeedsItsHeadingInTheCorner()
+    {
+        Assert.Null(Maps.Find([.. Passes(Paused)[0].Where(l => l.Text != "MAP MODIFIERS")], Width));
+        Assert.Null(Maps.Find([.. Passes(Paused)[0].Select(l => l with { X = l.X + 400 })], Width));
+        Assert.Null(Maps.Find([.. Passes(Paused)[0].Where(l => l.X > 100 || l.Y < 50)], Width));
+    }
+
+    [Theory]
+    [InlineData("AREA CONTAINS 5 ADDITIONAL")] // the first
+    [InlineData("20% MORE PACK")]
+    public void AMissedLineOfThePauseMenusListIsReported(string start)
+    {
+        var read = Read(Paused, (_, t) => t.StartsWith(start) ? null : t);
+        Assert.Single(read.Unsure);
+        Assert.Equal(21, read.Mods.Count);
+    }
+
+    /// <summary>Nothing is under that list to say where it ends, so the screen is checked for one more line in the mods' blue.</summary>
+    [Fact]
+    public void AMissedLastLineOfThePauseMenusListIsReported()
+    {
+        static string? NoLast(int _, string t) => t.StartsWith("80% INCREASED TABLETS") ? null : t;
+        var px = new byte[Width * 1440 * 4];
+        Assert.Empty(Read(Paused, NoLast, new Frame(Width, 1440, px)).Unsure);
+        for (int y = 604; y < 620; y++)
+            for (int x = 40; x < 90; x++) (px[(y * Width + x) * 4], px[(y * Width + x) * 4 + 1], px[(y * Width + x) * 4 + 2]) = (100, 55, 60);
+        Assert.Equal("the end of the list", Assert.Single(Read(Paused, NoLast, new Frame(Width, 1440, px)).Unsure));
+        Assert.Empty(Read(Paused, frame: new Frame(Width, 1440, px)).Unsure);
     }
 
     [Fact]

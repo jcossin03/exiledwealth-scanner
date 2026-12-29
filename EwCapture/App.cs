@@ -538,7 +538,7 @@ sealed class App : ApplicationContext
         }
         else if (!File.Exists(MapNoticePath))
         {
-            Notify($"{_readKey} reads a map's mods too: in the map, bring up its mod list (Tab) and press. The list goes to your Exiled Wealth account.", ToolTipIcon.Info);
+            Notify($"{_readKey} reads a map's mods too: in the map, bring up its mod list (Tab, or the pause menu on a controller) and press. The list goes to your Exiled Wealth account.", ToolTipIcon.Info);
             Remember(MapNoticePath, true, "map notice shown");
         }
         RefreshMenu();

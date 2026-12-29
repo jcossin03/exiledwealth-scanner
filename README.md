@@ -44,8 +44,8 @@ in a separate private repository.)
   a line it sends nothing, and the note says which one. A tooltip can be anywhere, so these
   presses copy the whole game window. This starts only when the website takes these items for
   your account, and the scanner tells you when it does. Any other item's tooltip is left alone.
-- **A map's mods**: in the map, bring up its mod list (Tab) and press the read key. The scanner reads
-  the list at the top right the same way ([`MapList.cs`](EwCapture.Core/Recognition/MapList.cs)) and sends
+- **A map's mods**: in the map, bring up its mod list (Tab, or the pause menu on a controller) and press the
+  read key. The scanner reads the list at the top right or top left the same way ([`MapList.cs`](EwCapture.Core/Recognition/MapList.cs)) and sends
   it with the map's name, so your sessions show each map as you ran it. Again, if it isn't sure of a line it
   sends nothing and says so, and this starts only when the website takes these lists.
 
