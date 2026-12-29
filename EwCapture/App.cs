@@ -33,6 +33,8 @@ sealed class App : ApplicationContext
     static string AutoUpdatePath => Path.Combine(DataDir, "auto-update.txt");
     /// <summary>Present once the "the read key reads waystones and tablets too" notice has been shown.</summary>
     static string ItemNoticePath => Path.Combine(DataDir, "item-notice.txt");
+    /// <summary>Present once the "the read key reads a map's mods too" notice has been shown.</summary>
+    static string MapNoticePath => Path.Combine(DataDir, "map-notice.txt");
     // Marker files too: in-game notes are on unless the player turns them off, the sound is off unless they turn it on.
     static string NotesOffPath => Path.Combine(DataDir, "read-notes-off.txt");
     static string SoundPath => Path.Combine(DataDir, "read-sound.txt");
@@ -60,6 +62,9 @@ sealed class App : ApplicationContext
     readonly SnapshotQueue _snapshots;
     // Waystones and tablets the read key read off their tooltips.
     readonly ItemCopyQueue _copies;
+    // The mod lists it read of the maps the player was in.
+    readonly MapReadQueue _maps;
+    bool _serverTakesMaps;
     // Whether this server takes them (whoami says): null until it has answered. Until it says yes, a press copies only
     // the stash side of the window and looks for no tooltip.
     bool? _serverTakesCopies;
@@ -124,6 +129,7 @@ sealed class App : ApplicationContext
         _queue = new UploadQueue(_server.CapturesDir);
         _snapshots = new SnapshotQueue(_server.SnapshotsDir);
         _copies = new ItemCopyQueue(_server.ItemCopiesDir);
+        _maps = new MapReadQueue(_server.MapReadsDir);
         _tokens = new TokenStore(_server);
         var http = _http = new HttpClient { BaseAddress = _server.BaseUrl, Timeout = TimeSpan.FromSeconds(60) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"ew-capture/{Version} (+https://exiledwealth.com)");
@@ -153,7 +159,7 @@ sealed class App : ApplicationContext
             if (_updater.State.Ready is { } v) { Log($"restarting to update to {v}"); _updater.RestartToApply(); return; }
             await CheckUpdates();
         };
-        _tabs = new TabReader(_snapshots, _icons, Log, () => OnUi(Queued), (at, text) => OnUi(() => ItemRead(at, text)));
+        _tabs = new TabReader(_snapshots, _icons, Log, () => OnUi(Queued), (at, text) => OnUi(() => ToSend(() => _copies.Enqueue(at, text))), (at, map) => OnUi(() => ToSend(() => _maps.Enqueue(at, map))));
         _notesWindow = new ReadNotesWindow(_notes);
         _notesItem.CheckedChanged += (_, _) => Remember(NotesOffPath, !_notesItem.Checked, $"in-game notes {(_notesItem.Checked ? "on" : "off")}");
         _soundItem.CheckedChanged += (_, _) => Remember(SoundPath, _soundItem.Checked, $"read sound {(_soundItem.Checked ? "on" : "off")}");
@@ -317,7 +323,7 @@ sealed class App : ApplicationContext
         try
         {
             var who = await _api.WhoAmIAsync();
-            if (who is not null) ServerTakesCopies(who.MapItems);
+            if (who is not null) ServerTakes(who);
             Link(who is null ? new LinkEvent.Refused(token)
                 : who.AccountName is { Length: > 0 } account ? new LinkEvent.WhoAmI(token, account)
                 : new LinkEvent.WhoAmIFailed(token));
@@ -485,7 +491,7 @@ sealed class App : ApplicationContext
         catch (Exception e) { Log($"read failed: {e}"); Problem("Couldn't copy the screen: the log says why"); return; }
         var note = _notes.Start();
         ShowNotes(window);
-        _tabs.Read(new Press(capture.Frame, at, whole && _serverTakesCopies == true, (ok, text) => OnUi(() =>
+        _tabs.Read(new Press(capture.Frame, at, whole && _serverTakesCopies == true, _serverTakesMaps, (ok, text) => OnUi(() =>
         {
             _lastRead = ok ? $"{at.LocalDateTime:HH:mm} {text}" : text;
             RefreshMenu();
@@ -516,6 +522,28 @@ sealed class App : ApplicationContext
         if (_soundItem.Checked) (ok ? System.Media.SystemSounds.Asterisk : System.Media.SystemSounds.Exclamation).Play();
     }
 
+    void ServerTakes(WhoAmI who)
+    {
+        ServerTakesCopies(who.MapItems);
+        ServerTakesMaps(who.MapMods);
+    }
+
+    void ServerTakesMaps(bool takes)
+    {
+        _serverTakesMaps = takes;
+        if (!takes)
+        {
+            var dropped = _maps.Clear();
+            if (dropped > 0) Log($"dropped {dropped} map lists: {_server.Host} doesn't take them");
+        }
+        else if (!File.Exists(MapNoticePath))
+        {
+            Notify($"{_readKey} reads a map's mods too: in the map, bring up its mod list (Tab) and press. The list goes to your Exiled Wealth account.", ToolTipIcon.Info);
+            Remember(MapNoticePath, true, "map notice shown");
+        }
+        RefreshMenu();
+    }
+
     /// <summary>What whoami said about item copies. A server that doesn't take them gets none: what's waiting is dropped.</summary>
     void ServerTakesCopies(bool takes)
     {
@@ -538,15 +566,15 @@ sealed class App : ApplicationContext
     /// <summary>After a fresh link, which doesn't ask whoami: does this server take item copies?</summary>
     async Task AskAboutCopies()
     {
-        try { if (await _api.WhoAmIAsync() is { } who) ServerTakesCopies(who.MapItems); }
+        try { if (await _api.WhoAmIAsync() is { } who) ServerTakes(who); }
         catch (Exception e) when (e is HttpRequestException or ScannerException or TaskCanceledException) { Log($"couldn't ask about item copies: {e.Message}"); }
     }
 
-    /// <summary>A press read a waystone or tablet: it goes up within 7 s, with any others read meanwhile.</summary>
-    void ItemRead(DateTimeOffset at, string text)
+    /// <summary>A press read a waystone, a tablet or a map's mods: it goes up within 7 s, with any others read meanwhile.</summary>
+    void ToSend(Action enqueue)
     {
-        try { _copies.Enqueue(at, text); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't queue an item: {e.Message}"); return; }
+        try { enqueue(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't queue a read: {e.Message}"); return; }
         _copyTimer.Start(); // already running: this one joins the ones waiting
         RefreshMenu();
     }
@@ -701,7 +729,7 @@ sealed class App : ApplicationContext
         await DrainShots();
     }
 
-    /// <param name="copiesOnly">Item copies alone, leaving a batch of reads to go on collecting.</param>
+    /// <param name="copiesOnly">Items and map lists alone, leaving a batch of reads to go on collecting.</param>
     async Task Drain(bool copiesOnly = false)
     {
         // The token this drain sends with: a 401 unlinks only if it's still the current one (LinkState).
@@ -716,8 +744,8 @@ sealed class App : ApplicationContext
                 _batch.Taken();
                 _debounce.Stop();
             }
-            int reads = copiesOnly ? 0 : _snapshots.Pending().Count, copies = _copies.Pending().Count;
-            if (reads + copies == 0) return;
+            int reads = copiesOnly ? 0 : _snapshots.Pending().Count, copies = _copies.Pending().Count, maps = _maps.Pending().Count;
+            if (reads + copies + maps == 0) return;
             var outcome = UploadOutcome.Stored;
             TimeSpan? retryAfter = null;
             if (reads > 0)
@@ -734,6 +762,13 @@ sealed class App : ApplicationContext
                 Log($"item copies: {sentCopies} of {copies} stored, {_copies.Pending().Count} still waiting ({how})");
                 if (how.StopsDrain()) { outcome = how; retryAfter = wait; }
                 if (notTaken) ServerTakesCopies(false);
+            }
+            if (maps > 0 && !outcome.StopsDrain())
+            {
+                var (sentMaps, how, wait, notTaken) = await _maps.SyncAsync(_api);
+                Log($"map lists: {sentMaps} of {maps} stored, {_maps.Pending().Count} still waiting ({how})");
+                if (how.StopsDrain()) { outcome = how; retryAfter = wait; }
+                if (notTaken) ServerTakesMaps(false);
             }
             switch (outcome)
             {
@@ -888,7 +923,8 @@ sealed class App : ApplicationContext
         var copies = _copies.Pending().Count;
         _queueItem.Text = $"Waiting to upload: {_snapshots.Pending().Count} reads"
             + (_server.IsDev ? $", {_queue.Pending().Count} screenshots" : "")
-            + (copies > 0 ? $", {copies} items" : "");
+            + (copies > 0 ? $", {copies} items" : "")
+            + (_maps.Pending().Count is > 0 and var maps ? $", {maps} maps" : "");
         var setAside = _snapshots.SetAsideCount();
         _setAsideItem.Text = $"Set aside: {setAside} reads";
         _setAsideItem.Visible = setAside > 0;

@@ -5,11 +5,12 @@ namespace EwCapture;
 
 /// <summary>One press of the read key: the screen copy it made, when, and who to tell how it went.</summary>
 /// <param name="Items">The copy is of the whole window and the server takes items: look for a tooltip first.</param>
+/// <param name="Maps">And it takes a map's mod list: look for that next.</param>
 /// <param name="Done">Whether something was read, and the line that says so. Called once, on the UI thread.</param>
-sealed record Press(Frame Screen, DateTimeOffset At, bool Items, Action<bool, string> Done);
+sealed record Press(Frame Screen, DateTimeOffset At, bool Items, bool Maps, Action<bool, string> Done);
 
 /// <summary>
-/// Reads the waystone or tablet being hovered, or else the open special tab, when the player presses
+/// Reads the waystone or tablet being hovered, or else the map's mod list, or else the open special tab, when the player presses
 /// the hotkey, from the one screen copy that press made. GGG's developer docs (checked 2026-11-14): "Reading from the screen or
 /// clipboard may only be performed once per manual key press." So there is no timer, and a
 /// press is never turned into a second copy. It never presses keys or clicks.
@@ -21,12 +22,14 @@ sealed class TabReader
     readonly Action<string> _log;
     readonly Action _queued;
     readonly Action<DateTimeOffset, string> _item;
+    readonly Action<DateTimeOffset, MapListRead> _map;
     readonly TabNamer _namer = new();
     readonly CountReader _counts = CountReader.FromEmbedded();
     LayoutSet? _layouts;
     StashReader? _reader;
     GemReader? _gems;
     ItemTooltip? _tooltips;
+    MapList? _maps;
     // Presses made while one is being read wait here with their copies, some 6 to 20 MB each.
     readonly PressQueue<Press> _presses;
 
@@ -44,9 +47,10 @@ sealed class TabReader
 
     /// <param name="queued">A snapshot was queued: time to upload. Called from the read, on the thread that started it.</param>
     /// <param name="item">A waystone or tablet was read: when, and its text.</param>
-    public TabReader(SnapshotQueue queue, IconCache icons, Action<string> log, Action queued, Action<DateTimeOffset, string> item)
+    /// <param name="map">A map's mod list was read whole: when, and the list.</param>
+    public TabReader(SnapshotQueue queue, IconCache icons, Action<string> log, Action queued, Action<DateTimeOffset, string> item, Action<DateTimeOffset, MapListRead> map)
     {
-        (_queue, _icons, _log, _queued, _item) = (queue, icons, log, queued, item);
+        (_queue, _icons, _log, _queued, _item, _map) = (queue, icons, log, queued, item, map);
         _presses = new PressQueue<Press>(maxWaiting: 5, ReadAsync);
     }
 
@@ -56,6 +60,7 @@ sealed class TabReader
         _reader = new StashReader(layouts, _icons, _counts);
         _gems = new GemReader(layouts, _icons);
         _tooltips = layouts.MapMods is { } mods ? new ItemTooltip(mods) : null;
+        _maps = layouts.MapMods?.Area is { } area ? new MapList(area) : null;
     }
 
     /// <summary>Read a press's copy now, or after the presses before it. False when <see cref="Full"/>.</summary>
@@ -78,13 +83,16 @@ sealed class TabReader
     }
 
     /// <summary>
-    /// The waystone or tablet whose tooltip is up, wherever it is (stash, inventory, map device), or null when there's
-    /// none and the press is for the stash. A gem's or currency's tooltip is none of these.
+    /// The waystone or tablet whose tooltip is up, wherever it is (stash, inventory, map device), or else the mod list of
+    /// the map the player is in. Null when there's neither and the press is for the stash. A gem's or currency's tooltip
+    /// is none of these.
     /// </summary>
     async Task<(bool Ok, string Text)?> ReadItem(Press press)
     {
         if (!press.Items || _tooltips is not { } tooltips || TabNameReader.Engine is not { } engine) return null;
-        if (await TooltipReader.ReadAsync(engine, press.Screen, tooltips) is not { } read) return null;
+        var window = await TooltipReader.WindowAsync(engine, press.Screen);
+        if (await TooltipReader.ReadAsync(engine, press.Screen, window, tooltips) is not { } read)
+            return press.Maps && _maps is { } maps && await TooltipReader.ReadMapAsync(engine, press.Screen, window, maps) is { } map ? MapRead(press, map) : null;
         if (read.Text is null)
         {
             // Half an item would count as a different one, so it isn't sent.
@@ -93,6 +101,21 @@ sealed class TabReader
         }
         _item(press.At, read.Text);
         var text = $"{read.Label}: {read.Mods} mod{(read.Mods == 1 ? "" : "s")}";
+        _log($"read {text}");
+        return (true, text);
+    }
+
+    (bool Ok, string Text) MapRead(Press press, MapListRead read)
+    {
+        var name = read.Area ?? "Map";
+        if (read.Unsure.Count > 0)
+        {
+            // Part of a list would pass for a map with fewer mods, so it isn't sent.
+            _log($"map not sent: {name}: unsure of {string.Join("; ", read.Unsure)}");
+            return (false, $"{name}: couldn't read {(read.Unsure.Count == 1 ? $"\"{read.Unsure[0]}\"" : $"{read.Unsure.Count} lines")}. Press again");
+        }
+        _map(press.At, read);
+        var text = $"{name}: {read.Mods.Count} map mod{(read.Mods.Count == 1 ? "" : "s")}";
         _log($"read {text}");
         return (true, text);
     }

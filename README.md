@@ -44,6 +44,10 @@ in a separate private repository.)
   a line it sends nothing, and the note says which one. A tooltip can be anywhere, so these
   presses copy the whole game window. This starts only when the website takes these items for
   your account, and the scanner tells you when it does. Any other item's tooltip is left alone.
+- **A map's mods**: in the map, bring up its mod list (Tab) and press the read key. The scanner reads
+  the list at the top right the same way ([`MapList.cs`](EwCapture.Core/Recognition/MapList.cs)) and sends
+  it with the map's name, so your sessions show each map as you ran it. Again, if it isn't sure of a line it
+  sends nothing and says so, and this starts only when the website takes these lists.
 
 ## What it sends
 
@@ -55,7 +59,8 @@ from GGG's image server (`web.poecdn.com`).
 | Once, when you link | `POST /api/scanner/link` | the code from the website, and this PC's name (so you can tell your PCs apart on the website) |
 | Reads waiting (5 s after your last press, or about every 10 s while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
 | Waystones and tablets waiting (within 7 s of a read) | `POST /api/scanner/items` | for each one you read: its text (name, type, modifiers, uses), and when you read it |
-| At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts and the game's waystone and tablet texts |
+| Map mod lists waiting (within 7 s of a read) | `POST /api/scanner/maps` | for each one you read: the map's name, its mods, and when you read it |
+| At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts and the game's waystone, tablet and map texts |
 | At start and after errors | `GET /api/scanner/whoami` | nothing: checks the link still works |
 | At start and every 6 h | `GET /api/scanner/releases/…` | nothing: checks for updates |
 | Only on the dev server (below), when you press the read key | `POST /api/scanner/captures` | the same screen copy the read used, and its metadata |
@@ -87,7 +92,7 @@ In `%LocalAppData%\ExiledWealth`: the device token (`token-exiledwealth.com.bin`
 encrypted for your Windows user with DPAPI), `log.txt` (up to 1 MB, includes tab
 names), the tab layouts, cached item pictures (`icons/`), reads waiting to upload
 (`snapshots/`), your read key and other tray settings if you changed them (small `.txt`
-files), and the waystones and tablets waiting to upload (`item-copies/`). Unlink from the tray menu or the website to stop it; delete the folder
+files), and the waystones and tablets waiting to upload (`item-copies/`) and map mod lists (`map-reads/`). Unlink from the tray menu or the website to stop it; delete the folder
 to remove everything.
 
 ## Updates

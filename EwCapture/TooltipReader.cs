@@ -6,21 +6,34 @@ using Windows.Security.Cryptography;
 namespace EwCapture;
 
 /// <summary>
-/// Reads the waystone or tablet tooltip on a press's screen copy with Windows' built-in OCR. The whole window is
-/// recognised once at its own size to find the tooltip, then the tooltip again enlarged, twice or three times, for
-/// ItemTooltip (Core) to compare. About half a second in all.
+/// Reads the waystone or tablet tooltip, or the map's mod list, on a press's screen copy with Windows' built-in OCR.
+/// The whole window is recognised once at its own size to find either, then that part again enlarged, for
+/// ItemTooltip or MapList (Core) to compare. About half a second in all.
 /// </summary>
 static class TooltipReader
 {
-    /// <summary>
-    /// The tooltip on a 1440p-high copy of the whole window, or null when there's none.
-    /// </summary>
-    public static async Task<TooltipRead?> ReadAsync(OcrEngine engine, Frame frame1440, ItemTooltip tooltips)
+    /// <summary>All the text on a 1440p-high copy of the whole window: where the two below look first.</summary>
+    public static Task<IReadOnlyList<TextLine>> WindowAsync(OcrEngine engine, Frame frame1440, bool luma = false) =>
+        Recognise(engine, frame1440, 0, 0, frame1440.Width, frame1440.Height, 1, luma);
+
+    /// <summary>The map's mod list, or null when there's none up.</summary>
+    public static async Task<MapListRead?> ReadMapAsync(OcrEngine engine, Frame frame1440, IReadOnlyList<TextLine> window, MapList maps)
     {
-        Task<IReadOnlyList<TextLine>> Window(bool luma) => Recognise(engine, frame1440, 0, 0, frame1440.Width, frame1440.Height, 1, luma);
-        var window = await Window(luma: false);
+        if (maps.Find(window, frame1440.Width) is not { } spot) return null;
+        Task<IReadOnlyList<TextLine>> Pass(int scale, bool luma) => Recognise(engine, frame1440, spot.X, spot.Y, spot.W, spot.H, scale, luma);
+        var passes = new List<IReadOnlyList<TextLine>> { window, await Pass(2, false), await Pass(3, false) };
+        var read = maps.Read(spot, passes);
+        if (read.Unsure.Count == 0) return read;
+        // By brightness as well: that settles most of what's unsure on a smaller screen.
+        passes.AddRange([await Pass(2, true), await Pass(3, true)]);
+        return maps.Read(spot, passes);
+    }
+
+    /// <summary>The tooltip, or null when there's none.</summary>
+    public static async Task<TooltipRead?> ReadAsync(OcrEngine engine, Frame frame1440, IReadOnlyList<TextLine> window, ItemTooltip tooltips)
+    {
         var spot = tooltips.Find(window);
-        if (spot is null && tooltips.Hinted(window)) spot = tooltips.Find([.. window, .. await Window(luma: true)]);
+        if (spot is null && tooltips.Hinted(window)) spot = tooltips.Find([.. window, .. await WindowAsync(engine, frame1440, luma: true)]);
         if (spot is null) return null;
         Task<IReadOnlyList<TextLine>> Pass(int scale, bool luma) => Recognise(engine, frame1440, spot.X, spot.Y, spot.W, spot.H, scale, luma);
         var passes = new List<IReadOnlyList<TextLine>> { await Pass(2, false), await Pass(3, false) };

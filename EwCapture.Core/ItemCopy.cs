@@ -6,26 +6,40 @@ namespace EwCapture.Core;
 /// Waystones and tablets read off the screen (ItemTooltip), waiting on disk until the server has them, oldest first.
 /// One small file each. The server calls them item copies: their text is in the format of the game's own Ctrl+C.
 /// </summary>
-public sealed class ItemCopyQueue(string dir)
+public sealed class ItemCopyQueue(string dir) : ReadQueue(dir, "items", MaxPerRequest, MaxWaiting)
 {
-    sealed record Entry(DateTimeOffset At, string Text);
-
-    static long _sequence;
-    public string Directory { get; } = dir;
-
     /// <summary>The server takes up to this many copies in one request.</summary>
     public const int MaxPerRequest = 25;
     /// <summary>A PC that can't reach the server keeps this many; older ones go first. A long day of maps is a few hundred.</summary>
     public const int MaxWaiting = 300;
 
-    public void Enqueue(DateTimeOffset at, string text)
+    public void Enqueue(DateTimeOffset at, string text) => Add(new { at, text });
+}
+
+/// <summary>The mod lists of the maps the player ran (MapList), waiting the same way. "mods" is the list, "area" the map's name if it was sure.</summary>
+public sealed class MapReadQueue(string dir) : ReadQueue(dir, "maps", 10, 100)
+{
+    public void Enqueue(DateTimeOffset at, Recognition.MapListRead read) => Add(new { at, area = read.Area, mods = read.Mods });
+}
+
+/// <summary>
+/// What the read key read, waiting on disk until the server has it, one file each and oldest first. A request to
+/// api/scanner/<paramref name="list"/> holds up to <paramref name="maxPerRequest"/> of them, under that same name.
+/// </summary>
+public abstract class ReadQueue(string dir, string list, int maxPerRequest, int maxWaiting)
+{
+    static long _sequence;
+    public string Directory { get; } = dir;
+
+    /// <param name="entry">As the server takes it: what's written is what's sent.</param>
+    protected void Add(object entry)
     {
         System.IO.Directory.CreateDirectory(Directory);
         var id = $"{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Interlocked.Increment(ref _sequence):D8}";
         var tmp = Path.Combine(Directory, id + ".json.tmp");
-        File.WriteAllText(tmp, JsonSerializer.Serialize(new Entry(at, text), CaptureMeta.Json));
+        File.WriteAllText(tmp, JsonSerializer.Serialize(entry, CaptureMeta.Json));
         File.Move(tmp, Path.Combine(Directory, id + ".json"));
-        foreach (var old in Pending().SkipLast(MaxWaiting)) File.Delete(Path.Combine(Directory, old + ".json"));
+        foreach (var old in Pending().SkipLast(maxWaiting)) File.Delete(Path.Combine(Directory, old + ".json"));
     }
 
     public IReadOnlyList<string> Pending() =>
@@ -33,7 +47,7 @@ public sealed class ItemCopyQueue(string dir)
             ? System.IO.Directory.EnumerateFiles(Directory, "*.json").Select(p => Path.GetFileNameWithoutExtension(p)!).Order(StringComparer.Ordinal).ToList()
             : [];
 
-    /// <summary>Drops everything waiting: the player turned copies off, or the server doesn't take them.</summary>
+    /// <summary>Drops everything waiting: the server doesn't take these.</summary>
     public int Clear()
     {
         var ids = Pending();
@@ -42,33 +56,32 @@ public sealed class ItemCopyQueue(string dir)
     }
 
     /// <summary>
-    /// Everything waiting, 25 copies a request. A request the server answered is done with, whatever it said
-    /// of each copy (one it refuses is not a waystone or tablet to it, and never will be); so is one it
-    /// refused whole. On a failure that isn't the copies' fault they wait for the next try. Returns how many
+    /// Everything waiting, a full request at a time. A request the server answered is done with, whatever it said
+    /// of each entry (one it refuses is no waystone, tablet or map to it, and never will be); so is one it
+    /// refused whole. On a failure that isn't the entries' fault they wait for the next try. Returns how many
     /// were stored, how the last request went, how long the server asked us to wait, and whether it said it
-    /// doesn't take item copies at all (then nothing is left waiting).
+    /// doesn't take these at all (then nothing is left waiting).
     /// </summary>
     public async Task<(int Sent, UploadOutcome Outcome, TimeSpan? RetryAfter, bool NotTaken)> SyncAsync(ScannerApi api, CancellationToken ct = default)
     {
         int sent = 0;
         while (true)
         {
-            var ids = Pending().Take(MaxPerRequest).ToList();
+            var ids = Pending().Take(maxPerRequest).ToList();
             if (ids.Count == 0) return (sent, UploadOutcome.Stored, null, false);
-            var items = new List<object>();
+            var entries = new List<JsonElement>();
             foreach (var id in ids)
             {
                 try
                 {
-                    var e = JsonSerializer.Deserialize<Entry>(await File.ReadAllTextAsync(Path.Combine(Directory, id + ".json"), ct), CaptureMeta.Json);
-                    if (e?.Text is not null) items.Add(new { at = e.At, text = e.Text });
+                    entries.Add(JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(Directory, id + ".json"), ct)));
                 }
                 catch (FileNotFoundException) { }
                 catch (JsonException) { } // unreadable: deleted with the batch below
             }
-            if (items.Count > 0)
+            if (entries.Count > 0)
             {
-                var res = await api.SendItemsAsync(JsonSerializer.Serialize(new { items }, CaptureMeta.Json), ct);
+                var res = await api.SendReadsAsync(list, JsonSerializer.Serialize(new Dictionary<string, object> { [list] = entries }, CaptureMeta.Json), ct);
                 if (res.Outcome is UploadOutcome.Unlinked or UploadOutcome.RetryLater) return (sent, res.Outcome, res.RetryAfter, false);
                 sent += res.Stored;
                 if (res.Outcome == UploadOutcome.Rejected)
@@ -79,7 +92,7 @@ public sealed class ItemCopyQueue(string dir)
                 }
             }
             Delete(ids);
-            if (ids.Count < MaxPerRequest) return (sent, UploadOutcome.Stored, null, false);
+            if (ids.Count < maxPerRequest) return (sent, UploadOutcome.Stored, null, false);
         }
     }
 

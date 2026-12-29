@@ -39,6 +39,9 @@ public sealed record ServerProfile(Uri BaseUrl, bool IsDev, string DataDir, stri
     /// <summary>Waystone and tablet copies waiting to go up (<see cref="ItemCopyQueue"/>).</summary>
     public string ItemCopiesDir => Path.Combine(QueuesDir, "item-copies");
 
+    /// <summary>Map mod lists waiting to go up (<see cref="MapReadQueue"/>).</summary>
+    public string MapReadsDir => Path.Combine(QueuesDir, "map-reads");
+
     public string ChoiceFile => Path.Combine(DataDir, ChoiceFileName);
 
     /// <summary>
