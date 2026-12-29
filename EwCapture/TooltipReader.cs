@@ -20,10 +20,11 @@ static class TooltipReader
     public static async Task<MapListRead?> ReadMapAsync(OcrEngine engine, Frame frame1440, IReadOnlyList<TextLine> window, MapList maps)
     {
         if (maps.Find(window, frame1440.Width) is not { } spot) return null;
-        Task<IReadOnlyList<TextLine>> Pass(int scale, bool luma) => Recognise(engine, frame1440, spot.X, spot.Y, spot.W, spot.H, scale, luma);
+        Task<IReadOnlyList<TextLine>> Pass(int scale, bool luma) => Recognise(engine, frame1440, spot.X, spot.Y, spot.W, spot.H, scale, luma, spot.Left);
         var passes = new List<IReadOnlyList<TextLine>> { window, await Pass(2, false), await Pass(3, false) };
         if (spot.Left)
         {
+            passes.Add(await Pass(4, false));
             // The map's name is across the window from this list, and grey: brightness reads it best.
             int x = Math.Max(0, frame1440.Width - 800);
             foreach (var (scale, luma) in new[] { (1, true), (2, true), (3, true) }) passes.Add(await Recognise(engine, frame1440, x, 0, frame1440.Width - x, 120, scale, luma));
@@ -53,8 +54,10 @@ static class TooltipReader
     /// <summary>
     /// The text in part of a frame, as dark on light with the contrast stretched, enlarged, with a margin. By default
     /// a pixel's brightness is its strongest colour, which keeps the blue modifier lines as bright as the white ones.
+    /// <paramref name="dim"/> is for the pause menu's list, whose text is 100 at its brightest: stretched like the rest
+    /// it stays faint, and "+1" comes back as "41".
     /// </summary>
-    internal static async Task<IReadOnlyList<TextLine>> Recognise(OcrEngine engine, Frame f, int left, int top, int w, int h, int scale, bool luma)
+    internal static async Task<IReadOnlyList<TextLine>> Recognise(OcrEngine engine, Frame f, int left, int top, int w, int h, int scale, bool luma, bool dim = false)
     {
         const int pad = 24;
         w = Math.Min(w, f.Width - left);
@@ -71,7 +74,8 @@ static class TooltipReader
                 {
                     int i = ((top + y) * f.Width + left + x) * 4;
                     float v = luma ? src[i + 2] * 0.299f + src[i + 1] * 0.587f + src[i] * 0.114f : Math.Max(src[i], Math.Max(src[i + 1], src[i + 2]));
-                    tone[y * w + x] = Math.Clamp(255 - (luma ? (v - 30) * 255 / 130 : (v - 60) * 255 / 160), 0, 255);
+                    var (black, range) = (dim, luma) switch { (true, false) => (40, 70), (true, true) => (20, 50), (_, true) => (30, 130), _ => (60, 160) };
+                    tone[y * w + x] = Math.Clamp(255 - (v - black) * 255 / range, 0, 255);
                 }
             });
             var o = new byte[W * H * 4];

@@ -36,12 +36,12 @@ sealed partial class GameLines
         if (!_texts.TryGetValue(key, out var text))
         {
             // A slipped letter or two in a long line is fine, as long as nothing else the game says is as close.
-            int allowed = Math.Max(1, key.Length / 14), best = allowed + 1, next = best + 1;
+            int allowed = Math.Max(1, key.Length / 14), best = allowed + 1, next = best + 2;
             foreach (var (k, t) in _texts)
             {
                 if (k.Count(c => c == '#') != numbers.Count) continue;
                 int d = Distance(key, k, next);
-                if (d < best) (next, best, text) = (best, d, t); else if (d < next) next = d;
+                if (d < best) (next, best, text) = (text is null ? next : best, d, t); else if (d < next) next = d;
             }
             if (text is null || best > allowed || next <= best + 1) return null;
         }

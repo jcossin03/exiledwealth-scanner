@@ -4,7 +4,7 @@ using EwCapture.Core.Recognition;
 namespace EwCapture.Tests;
 
 /// <summary>
-/// Map mod lists (Tab) as Windows' OCR read them off real screenshots of three maps, one of them on a controller's pause menu (map-lists.json: each line's text and
+/// Map mod lists (Tab) as Windows' OCR read them off real screenshots of four maps, two of them on a controller's pause menu (map-lists.json: each line's text and
 /// box; the server's city is replaced), checked against the lists copied out by eye. The screenshots hold game art, so they aren't in the repository.
 /// </summary>
 public class MapListTests
@@ -18,7 +18,7 @@ public class MapListTests
     public static TheoryData<string> Captures => [.. Samples.Keys];
 
     const int Width = 3440;
-    const string Slick = "3dfd8c45", VaalCity = "468b2bb1", Finished = "615020ec", Paused = "296662b6";
+    const string Slick = "3dfd8c45", VaalCity = "468b2bb1", Finished = "615020ec", Paused = "296662b6", Dim = "7f566048";
 
     /// <summary>A sample's recognitions, with every line passed through <paramref name="change"/> (null drops it).</summary>
     static List<IReadOnlyList<TextLine>> Passes(string capture, Func<int, string, string?>? change = null) =>
@@ -119,6 +119,14 @@ public class MapListTests
     {
         Assert.Equal("MONSTERS SING 12% LOUDER", Assert.Single(Read(Slick, (_, t) => t.StartsWith("29% MORE") ? "MONSTERS SING 12% LOUDER" : t).Unsure));
         Assert.Empty(Read(VaalCity, (_, t) => t.Replace("EFFECTIVENESS", "EFFECTTVENESS")).Unsure);
+    }
+
+    /// <summary>Its first press in game was held back over these two lines, "+1" as "41" and "gain" as "CAIN".</summary>
+    [Fact]
+    public void OneSlippedLetterInAShortLineIsFineButALostSignIsnt()
+    {
+        Assert.Equal(Samples[Dim].Mods, Read(Dim, (_, t) => t.Replace("EXPERIENCE GAIN", "EXPERIENCE CAIN")).Mods);
+        Assert.Equal("41 TO MONSTER LEVEL OF AREA", Assert.Single(Read(Dim, (_, t) => t.Replace("+1 TO", "41 TO")).Unsure));
     }
 
     [Fact]
