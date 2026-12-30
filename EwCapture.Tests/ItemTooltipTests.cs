@@ -104,6 +104,14 @@ public class ItemTooltipTests
     }
 
     [Fact]
+    public void APlusReadAsAFourIsUnsureNotFourHundred()
+    {
+        var read = Read(Waystone, (_, t) => t.Replace("+31%", "431%"));
+        Assert.Null(read.Text);
+        Assert.Equal(["431% MONSTER ELEMENTAL RESISTANCES"], read.Unsure);
+    }
+
+    [Fact]
     public void ANameWithASpaceInsideAWordIsStillTheSameName()
     {
         // Read off a real tablet as MYTHICAL ANTHEM, MYTH ANTHEM and MYTH ICAL ANTH EM.
