@@ -316,6 +316,8 @@ public sealed partial class ItemTooltip
             var v = numbers[n].TrimStart('+');
             if (slots[n].Value != "#" && slots[n].Value != v) return null; // the game's own number, misread
             o.Append(text, from, slots[n].Index - from);
+            // Where the game always writes a sign, a number without one has it misread: "+35%" comes back as "435%".
+            if (o.Length > 0 && o[^1] == '+' && numbers[n][0] is not ('+' or '-')) return null;
             if (v[0] == '-' && o.Length > 0 && o[^1] == '+') o.Length--;
             o.Append(v);
             from = slots[n].Index + slots[n].Length;
