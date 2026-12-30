@@ -26,8 +26,11 @@ public class RecognitionTests
         throw new DirectoryNotFoundException("scanner/ not found above the test binaries");
     }
 
+    // Newer ones sit beside their captures: what a stash holds is its owner's business, and this repository is public.
+    static readonly string[] GoldenDirs = [Path.Combine(ScannerDir, "EwCapture.Tests", "golden"), Path.Combine(Fixtures, "golden")];
+
     public static IEnumerable<object[]> Goldens() =>
-        Directory.GetFiles(Path.Combine(ScannerDir, "EwCapture.Tests", "golden"), "*.json").Order().Select(p => new object[] { Path.GetFileName(p) });
+        GoldenDirs.Where(Directory.Exists).SelectMany(d => Directory.GetFiles(d, "*.json")).Select(p => Path.GetFileName(p)).Order().Select(f => new object[] { f });
 
     sealed record GoldenRead(int Slot, string Item, int Count);
     sealed record Golden(string Capture, string Layout, bool CheckedByEye, GoldenRead[] Reads);
@@ -36,7 +39,7 @@ public class RecognitionTests
     [MemberData(nameof(Goldens))]
     public void ReadsTheCaptureLikeTheVerifiedPrototype(string goldenFile)
     {
-        var golden = JsonSerializer.Deserialize<Golden>(File.ReadAllText(Path.Combine(ScannerDir, "EwCapture.Tests", "golden", goldenFile)),
+        var golden = JsonSerializer.Deserialize<Golden>(File.ReadAllText(GoldenDirs.Select(d => Path.Combine(d, goldenFile)).First(File.Exists)),
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
         var capture = Path.Combine(Fixtures, golden.Capture);
         Assert.True(File.Exists(capture), $"fixture {capture} missing: copy the captures into scanner/fixtures or set EW_FIXTURES");
@@ -48,6 +51,20 @@ public class RecognitionTests
         var got = result.Reads.Select(r => $"{r.Slot}:{r.Item}:{r.Count}").ToList();
         var want = golden.Reads.Select(r => $"{r.Slot}:{r.Item}:{r.Count}").ToList();
         Assert.Equal(want, got);
+    }
+
+    [Theory]
+    [InlineData(1920, 1080)]
+    [InlineData(5120, 2160)] // its width doesn't scale to whole pixels
+    [InlineData(3440, 1440)]
+    public void TheStashSideOfAWholeScaledFrameIsTheStashSideScaled(int w, int h)
+    {
+        var px = new byte[w * h * 4];
+        new Random(1).NextBytes(px);
+        var frame = new Frame(w, h, px);
+        var whole = frame.NormalisedTo1440(int.MaxValue);
+        Assert.Equal((int)Math.Floor(w * 1440.0 / h), whole.Width);
+        Assert.Equal(frame.NormalisedTo1440().Bgra, whole.NormalisedTo1440().Bgra);
     }
 
     [Theory]

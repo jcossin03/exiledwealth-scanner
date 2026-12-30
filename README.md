@@ -16,15 +16,15 @@ in a separate private repository.)
   Windows tells the app about that one key combination and nothing else. It holds the
   key only while the game is in front, so it works as usual in your other programs. To
   know that, it asks Windows which program's window is in front, not what's in it.
-- Each press makes **one** copy of the game window's stash side (`CopyFromScreen`),
-  and only while Path of Exile 2 is the window in front. There is no timer: between
+- Each press makes **one** copy of the game window's stash side (`CopyFromScreen`), or
+  of the whole game window once your account takes waystones and tablets (below), and only while Path of Exile 2 is the window in front. There is no timer: between
   presses it reads nothing. This follows GGG's rule for third-party tools: "Reading
   from the screen or clipboard may only be performed once per manual key press"
   ([developer docs](https://www.pathofexile.com/developer/docs)). Before 0.5.0 it
   checked the screen every 2 s on its own.
 - Press again while a tab is still being read and the new copy waits its turn: go from
   tab to tab, one press each, without waiting.
-- A small note beside the stash says what each press read, or why it couldn't. It's a
+- A small note over the game says what each press read, or why it couldn't. It's a
   window of its own: it never takes focus, clicks go through it to the game, and Windows
   leaves it out of screen copies. Turn it off, or add a sound, from the tray menu.
 - What sits in a free slot (the Currency and Essence tabs have some) is named by comparing it with
@@ -37,6 +37,13 @@ in a separate private repository.)
   is by matching item pictures against tab layouts from the game data, and reads
   each stack count by matching digit templates. The tab's name is read with
   Windows' built-in OCR.
+- **Waystones and tablets**: hover one, in your stash, inventory or map device, and press
+  the read key. The scanner finds the item's tooltip on that press's copy with the same OCR,
+  matches each line to the game's own texts ([`ItemTooltip.cs`](EwCapture.Core/Recognition/ItemTooltip.cs))
+  and sends the item to your account, so your sessions show what you ran. If it isn't sure of
+  a line it sends nothing, and the note says which one. A tooltip can be anywhere, so these
+  presses copy the whole game window. This starts only when the website takes these items for
+  your account, and the scanner tells you when it does. Any other item's tooltip is left alone.
 
 ## What it sends
 
@@ -46,8 +53,9 @@ from GGG's image server (`web.poecdn.com`).
 | When | Request | Contents |
 |---|---|---|
 | Once, when you link | `POST /api/scanner/link` | the code from the website, and this PC's name (so you can tell your PCs apart on the website) |
-| Reads waiting (30 s after your last press, at least every 2 min while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
-| At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts |
+| Reads waiting (5 s after your last press, or about every 10 s while you keep pressing) | `POST /api/scanner/sync` | for each tab you read: its type, name, position and when it was read, and per slot a slot number and a count (the slot says what item it holds; for the Currency and Essence tabs' free slots, the item's name; for the Gem tab, each gem's name and count, and the levels the press read) ([`Snapshots.cs`](EwCapture.Core/Snapshots.cs)) |
+| Waystones and tablets waiting (within 7 s of a read) | `POST /api/scanner/items` | for each one you read: its text (name, type, modifiers, uses), and when you read it |
+| At start and hourly | `GET /api/scanner/layouts` | nothing: downloads the tab layouts and the game's waystone and tablet texts |
 | At start and after errors | `GET /api/scanner/whoami` | nothing: checks the link still works |
 | At start and every 6 h | `GET /api/scanner/releases/…` | nothing: checks for updates |
 | Only on the dev server (below), when you press the read key | `POST /api/scanner/captures` | the same screen copy the read used, and its metadata |
@@ -78,7 +86,8 @@ Every request carries the app's version in its `User-Agent`.
 In `%LocalAppData%\ExiledWealth`: the device token (`token-exiledwealth.com.bin`,
 encrypted for your Windows user with DPAPI), `log.txt` (up to 1 MB, includes tab
 names), the tab layouts, cached item pictures (`icons/`), reads waiting to upload
-(`snapshots/`), and your read key and other tray settings if you changed them (small `.txt` files). Unlink from the tray menu or the website to stop it; delete the folder
+(`snapshots/`), your read key and other tray settings if you changed them (small `.txt`
+files), and the waystones and tablets waiting to upload (`item-copies/`). Unlink from the tray menu or the website to stop it; delete the folder
 to remove everything.
 
 ## Updates

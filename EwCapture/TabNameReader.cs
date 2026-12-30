@@ -13,7 +13,7 @@ namespace EwCapture;
 static class TabNameReader
 {
     const int Scale = 3; // OCR reads small text much better enlarged
-    static readonly OcrEngine? Engine =
+    internal static readonly OcrEngine? Engine =
         OcrEngine.TryCreateFromLanguage(new Language("en-US")) ?? OcrEngine.TryCreateFromUserProfileLanguages();
 
     public static bool Available => Engine is not null;

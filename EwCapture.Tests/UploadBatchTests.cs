@@ -16,13 +16,13 @@ public class UploadBatchTests
     }
 
     [Fact]
-    public void AReadWaitsThirtySecondsForTheNextPress()
+    public void AReadWaitsFiveSecondsForTheNextPress()
     {
         var b = new UploadBatch();
         b.Add(At(0));
         Assert.False(b.DrainNow(At(0), NoWait));
-        Assert.False(b.DrainNow(At(29), NoWait)); // the retry tick at 29 s leaves it alone
-        Assert.True(b.DrainNow(At(30), NoWait));
+        Assert.False(b.DrainNow(At(4), NoWait)); // a retry tick meanwhile leaves it alone
+        Assert.True(b.DrainNow(At(5), NoWait));
     }
 
     [Fact]
@@ -30,20 +30,19 @@ public class UploadBatchTests
     {
         var b = new UploadBatch();
         b.Add(At(0));
-        b.Add(At(20));
-        b.Add(At(40));
-        Assert.False(b.DrainNow(At(60), NoWait)); // 30 s after the first press, but only 20 s after the last
-        Assert.True(b.DrainNow(At(70), NoWait));
+        b.Add(At(3));
+        Assert.False(b.DrainNow(At(6), NoWait)); // 6 s after the first press, but only 3 s after the last
+        Assert.True(b.DrainNow(At(8), NoWait));
     }
 
     [Fact]
-    public void ALongSessionStillGoesUpEveryTwoMinutes()
+    public void GoingFromTabToTabStillSendsAboutEveryTenSeconds()
     {
         var b = new UploadBatch();
-        for (var s = 0; s < 120; s += 10) b.Add(At(s));
-        Assert.False(b.DrainNow(At(119), NoWait));
-        b.Add(At(120));
-        Assert.True(b.DrainNow(At(120), NoWait)); // the press that reaches two minutes sends it
+        for (var s = 0; s < 10; s += 2) b.Add(At(s));
+        Assert.False(b.DrainNow(At(9), NoWait));
+        b.Add(At(10));
+        Assert.True(b.DrainNow(At(10), NoWait)); // the press that reaches ten seconds sends it
     }
 
     [Fact]
@@ -65,11 +64,13 @@ public class UploadBatchTests
     {
         var b = new UploadBatch();
         b.Add(At(0));
-        b.Add(At(100));
-        b.Taken();                               // the drain at 130 s sends both reads
-        b.Add(At(131));                          // pressed while that request was out
-        Assert.False(b.DrainNow(At(150), NoWait)); // a fresh 30 s, not the old batch's two minutes
-        Assert.True(b.DrainNow(At(161), NoWait));
+        b.Add(At(4));
+        b.Taken();                               // the drain at 9 s sends both reads
+        Assert.False(b.Collecting);
+        b.Add(At(10));                           // pressed while that request was out
+        Assert.True(b.Collecting);
+        Assert.False(b.DrainNow(At(12), NoWait)); // a fresh 5 s, not the old batch's ten
+        Assert.True(b.DrainNow(At(15), NoWait));
     }
 
     [Fact]
@@ -79,6 +80,6 @@ public class UploadBatchTests
         b.Add(At(0));
         b.Taken();                                 // drained with nothing (or everything) waiting
         b.Add(At(600));
-        Assert.False(b.DrainNow(At(600), NoWait)); // not "waited two minutes already"
+        Assert.False(b.DrainNow(At(600), NoWait)); // not "waited ten seconds already"
     }
 }

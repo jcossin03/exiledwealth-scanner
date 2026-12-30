@@ -40,16 +40,17 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
     public object ToSyncRead() => new { layout = Tab.Layout, name = Tab.Name, index = Tab.Index, at = CapturedAt, counts = Reads.Select(r => r.Open ? new object[] { r.Slot, r.Count, r.Item } : [r.Slot, r.Count]).ToArray(), levels = Levels };
 
     /// <summary>
-    /// What identifies the tab: a newer read of the same key replaces one still waiting. Gem tab presses scrolled to
-    /// other levels each say something the others don't, so each range waits on its own (the site adds them up).
+    /// What identifies the tab: two reads of the same key never go up in one request. Gem tab presses scrolled to
+    /// other levels each say something the others don't, so each range has its own (the site adds them up).
     /// </summary>
     public string Key => Levels is { } levels ? $"{Tab.Layout}|{Tab.Name}|{GemRead.Spans(levels)}" : $"{Tab.Layout}|{Tab.Name}";
 }
 
 /// <summary>
-/// Snapshots waiting on disk until the server has them, oldest first. One file per tab: the
-/// user wants to know what the tab holds now, so a newer read of a tab replaces the one still
-/// waiting. A site outage then costs one upload per tab afterwards, not one per read.
+/// Snapshots waiting on disk until the server has them, oldest first. Every read of a tab
+/// counts, not only the newest: one taken just before a session ended is what the session is worked out from, and the
+/// next one belongs after it. The site keeps only the newest read of a tab in a request, so each goes in its own.
+/// A tab keeps at most <see cref="MaxPerTab"/> waiting: a long outage mustn't end in a flood.
 /// <para>
 /// Reads the server refuses are set aside, never deleted on the spot: in rejected/ for good (a read
 /// refused on its own, an unreadable file, a read an old version left), or in rejected/whole when the
@@ -60,6 +61,8 @@ public sealed record Snapshot(DateTimeOffset CapturedAt, string Tool, string Pat
 public sealed class SnapshotQueue(string dir)
 {
     static long _sequence;
+    /// <summary>Reads of one tab that wait at most; past it the oldest goes.</summary>
+    public const int MaxPerTab = 10;
     public string Directory { get; } = dir;
     public string RejectedDirectory => Path.Combine(Directory, "rejected");
     /// <summary>Reads a whole-body refusal set aside, waiting for their one more try.</summary>
@@ -95,11 +98,12 @@ public sealed class SnapshotQueue(string dir)
             try { File.Delete(tmp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             throw;
         }
-        // The older read of this tab goes only once the newer one is on disk: a write that fails keeps it.
-        foreach (var old in System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json").ToList())
-            if (Path.GetFileNameWithoutExtension(old) != id) File.Delete(old);
+        // The oldest goes only once the newer one is on disk: a write that fails keeps them all.
+        foreach (var old in Pending().Where(w => TabOf(w) == tab).SkipLast(MaxPerTab)) File.Delete(Path.Combine(Directory, old + ".json"));
         return id;
     }
+
+    static string TabOf(string id) => id[(id.LastIndexOf('-') + 1)..];
 
     public IReadOnlyList<string> Pending() =>
         System.IO.Directory.Exists(Directory)
@@ -119,8 +123,8 @@ public sealed class SnapshotQueue(string dir)
     static readonly JsonSerializerOptions SyncJson = new(CaptureMeta.Json) { WriteIndented = false };
 
     /// <summary>
-    /// Everything waiting, in one request per 50 reads (fewer when 50 don't fit in <see cref="MaxSyncBytes"/>):
-    /// the server answers each read on its own. A stored
+    /// Everything waiting, in one request per 50 reads (fewer when 50 don't fit in <see cref="MaxSyncBytes"/>, or a
+    /// tab was read again: that read starts the next request). The server answers each read on its own. A stored
     /// read is deleted, a refused one set aside for good; a refused request (400) sets its reads aside for
     /// one more try (see the class notes); on a failure that isn't the reads' fault they all wait for the
     /// next try. Once a request is stored, reads waiting for their one more try go back in line, for the
@@ -132,16 +136,18 @@ public sealed class SnapshotQueue(string dir)
         int sent = 0;
         while (true)
         {
-            var ids = Pending().Take(MaxReadsPerSync).ToList();
+            var waiting = Pending();
+            var tabs = new HashSet<string>(StringComparer.Ordinal);
+            var ids = waiting.Take(MaxReadsPerSync).TakeWhile(id => tabs.Add(TabOf(id))).ToList();
             if (ids.Count == 0) return (sent, UploadOutcome.Stored, null);
             var reads = new List<(string Id, Snapshot Snap)>();
             foreach (var id in ids)
             {
                 try { reads.Add((id, JsonSerializer.Deserialize<Snapshot>(await File.ReadAllTextAsync(Path.Combine(Directory, id + ".json"), ct), CaptureMeta.Json)!)); }
-                catch (FileNotFoundException) { } // replaced by a newer read of the same tab meanwhile
+                catch (FileNotFoundException) { } // dropped for a newer read of the same tab meanwhile (MaxPerTab)
                 catch (JsonException) { SetAside(id); } // a file we can't read back will never upload
             }
-            if (reads.Count == 0) continue; // every one was replaced or unreadable: look again, nothing to send for these
+            if (reads.Count == 0) continue; // every one was dropped or unreadable: look again, nothing to send for these
             var (body, fit) = SyncBody(reads.Select(r => r.Snap).ToList());
             // Reads past the size limit stay waiting, for the next request of this drain.
             bool all = fit == reads.Count;
@@ -161,7 +167,7 @@ public sealed class SnapshotQueue(string dir)
                 else SetAside(reads[i].Id); // refused on its own: the server looked at it, so no retry
             }
             RequeueForRetry();
-            if (ids.Count < MaxReadsPerSync && all) return (sent, UploadOutcome.Stored, null);
+            if (ids.Count == waiting.Count && all) return (sent, UploadOutcome.Stored, null);
         }
     }
 
@@ -192,7 +198,6 @@ public sealed class SnapshotQueue(string dir)
 
     /// <summary>
     /// The server stores again: reads a whole-body refusal set aside go back in line, each once per session.
-    /// One whose tab has a newer read waiting is deleted instead, as <see cref="Enqueue"/> would have.
     /// </summary>
     int RequeueForRetry()
     {
@@ -202,8 +207,6 @@ public sealed class SnapshotQueue(string dir)
         {
             var id = Path.GetFileNameWithoutExtension(file);
             _retried.Add(id);
-            var tab = id[(id.LastIndexOf('-') + 1)..];
-            if (System.IO.Directory.EnumerateFiles(Directory, $"*-{tab}.json").Any()) { File.Delete(file); continue; }
             File.Move(file, Path.Combine(Directory, id + ".json"), overwrite: true);
             n++;
         }
@@ -261,7 +264,7 @@ public sealed class SnapshotQueue(string dir)
     void SetAside(string id, bool forRetry = false)
     {
         var file = Path.Combine(Directory, id + ".json");
-        // A newer read of the same tab replaces the file (Enqueue) while its request is out: then
+        // Newer reads of the same tab can push the file out (Enqueue, MaxPerTab) while its request is out: then
         // there's nothing left to set aside. Enqueue and SyncAsync share one thread, so this can't race.
         if (!File.Exists(file)) return;
         var dir = forRetry ? WholeRejectedDirectory : RejectedDirectory;

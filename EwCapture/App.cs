@@ -31,12 +31,15 @@ sealed class App : ApplicationContext
     // Opt-in: install a downloaded update by restarting on its own, but only while the game isn't running.
     // Off by default; nobody gets restarted without having asked for it. Remembered as a marker file.
     static string AutoUpdatePath => Path.Combine(DataDir, "auto-update.txt");
+    /// <summary>Present once the "the read key reads waystones and tablets too" notice has been shown.</summary>
+    static string ItemNoticePath => Path.Combine(DataDir, "item-notice.txt");
     // Marker files too: in-game notes are on unless the player turns them off, the sound is off unless they turn it on.
     static string NotesOffPath => Path.Combine(DataDir, "read-notes-off.txt");
     static string SoundPath => Path.Combine(DataDir, "read-sound.txt");
     // Retries start at 30 s. While the server can't take uploads they stretch toward five minutes, or to
     // what Retry-After asks: an outage must not be met by every scanner knocking twice a minute.
     static readonly TimeSpan RetryMin = TimeSpan.FromSeconds(30), RetryMax = TimeSpan.FromMinutes(5), RetryAfterMax = TimeSpan.FromHours(24);
+    static readonly TimeSpan ShotsWait = TimeSpan.FromMinutes(1); // the server counts screenshots by the minute
     /// <summary>Set by a server switch: Program starts a fresh copy once this one has let go of its mutex.</summary>
     public static bool RestartRequested { get; private set; }
 
@@ -55,6 +58,11 @@ sealed class App : ApplicationContext
     // Queues are per server: a read taken while pointed at dev must never reach the live site.
     readonly UploadQueue _queue;
     readonly SnapshotQueue _snapshots;
+    // Waystones and tablets the read key read off their tooltips.
+    readonly ItemCopyQueue _copies;
+    // Whether this server takes them (whoami says): null until it has answered. Until it says yes, a press copies only
+    // the stash side of the window and looks for no tooltip.
+    bool? _serverTakesCopies;
     readonly IconCache _icons;
     readonly TabReader _tabs;
     readonly System.Windows.Forms.Timer _layoutRefresh = new() { Interval = 3_600_000 };
@@ -69,17 +77,25 @@ sealed class App : ApplicationContext
     // Where the update check stands (UpdateState in Core): both update lines in the menu come from it.
     readonly Updater _updater;
     string _lastRead = "none yet";
-    string? _layoutsVersion;
+    readonly LayoutCache _layoutCache = new(LayoutsPath);
+    LayoutSet? _layouts;
+    string? _layoutsETag; // the server's, for the layouts in use: an hourly check that finds them current downloads nothing
     SynchronizationContext? _ui;
     readonly ScannerApi _api;
     readonly HttpClient _http;
     readonly System.Windows.Forms.Timer _retry = new() { Interval = (int)RetryMin.TotalMilliseconds };
     DateTime _nextAttempt = DateTime.MinValue;
-    // Reads are sent in batches (UploadBatch decides): a new read waits 30 s for the next press, so reading
-    // ten tabs in a row is one request, not ten, and a long session still goes up every two minutes. The
+    // Reads are sent in batches (UploadBatch decides): a new read waits a few seconds for the next press, so reading
+    // ten tabs in a row is a few requests, not ten, and each tab still shows on the site soon after it's read. The
     // debounce timer wakes us when the presses stop; the retry tick leaves a collecting batch alone.
     readonly UploadBatch _batch = new();
     readonly System.Windows.Forms.Timer _debounce = new() { Interval = (int)UploadBatch.Quiet.TotalMilliseconds };
+    // Copies go up on their own, 7 s after the first one waiting: a session being set up on the website counts them
+    // as they come. Not sooner: the server takes ten of these requests a minute.
+    readonly System.Windows.Forms.Timer _copyTimer = new() { Interval = 7_000 };
+    // Dev's screenshots go up on their own: some 9 MB each and ten a minute at most, they mustn't hold up the reads.
+    bool _sendingShots;
+    DateTime _nextShots = DateTime.MinValue;
     // The last "update ready; waiting for …" line logged, so the retry tick doesn't repeat it.
     string? _updateWaitLogged;
     readonly ToolStripMenuItem _accountItem = new() { Enabled = false };
@@ -107,6 +123,7 @@ sealed class App : ApplicationContext
         if (serverWarning is not null) Log(serverWarning);
         _queue = new UploadQueue(_server.CapturesDir);
         _snapshots = new SnapshotQueue(_server.SnapshotsDir);
+        _copies = new ItemCopyQueue(_server.ItemCopiesDir);
         _tokens = new TokenStore(_server);
         var http = _http = new HttpClient { BaseAddress = _server.BaseUrl, Timeout = TimeSpan.FromSeconds(60) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"ew-capture/{Version} (+https://exiledwealth.com)");
@@ -136,7 +153,7 @@ sealed class App : ApplicationContext
             if (_updater.State.Ready is { } v) { Log($"restarting to update to {v}"); _updater.RestartToApply(); return; }
             await CheckUpdates();
         };
-        _tabs = new TabReader(_snapshots, _icons, Log, () => OnUi(Queued));
+        _tabs = new TabReader(_snapshots, _icons, Log, () => OnUi(Queued), (at, text) => OnUi(() => ItemRead(at, text)));
         _notesWindow = new ReadNotesWindow(_notes);
         _notesItem.CheckedChanged += (_, _) => Remember(NotesOffPath, !_notesItem.Checked, $"in-game notes {(_notesItem.Checked ? "on" : "off")}");
         _soundItem.CheckedChanged += (_, _) => Remember(SoundPath, _soundItem.Checked, $"read sound {(_soundItem.Checked ? "on" : "off")}");
@@ -217,10 +234,17 @@ sealed class App : ApplicationContext
             // Retries only: a batch still collecting goes up when the presses stop (the debounce), or
             // at UploadBatch.Max. Backoff and Retry-After hold this through _nextAttempt.
             if (_batch.DrainNow(DateTime.UtcNow, _nextAttempt)) await Drain();
+            await DrainShots();
             // Opted in, an update waits for the game to close: this tick notices when it has.
             if (_autoUpdateItem.Checked) ApplyUpdateIfIdle();
         };
         _debounce.Tick += async (_, _) => await Flush();
+        _copyTimer.Tick += async (_, _) =>
+        {
+            if (_draining) return; // the next tick sends them
+            _copyTimer.Stop();
+            await Drain(copiesOnly: true);
+        };
         _retry.Start();
         _layoutRefresh.Tick += async (_, _) => await LoadLayouts();
         _layoutRefresh.Start();
@@ -293,6 +317,7 @@ sealed class App : ApplicationContext
         try
         {
             var who = await _api.WhoAmIAsync();
+            if (who is not null) ServerTakesCopies(who.MapItems);
             Link(who is null ? new LinkEvent.Refused(token)
                 : who.AccountName is { Length: > 0 } account ? new LinkEvent.WhoAmI(token, account)
                 : new LinkEvent.WhoAmIFailed(token));
@@ -346,7 +371,7 @@ sealed class App : ApplicationContext
         if (_updater.State.Ready is not { } v) return;
         var waitingFor = GameWindow.GameRunning() ? "the game to close"
             : _tabs.Busy ? "the last reads to finish"
-            : _draining ? "the upload to finish"
+            : _draining || _sendingShots ? "the upload to finish"
             : DialogOpen ? "an Exiled Wealth window to close"
             : _link.Kind == LinkKind.Linking ? "the link to finish"
             : null;
@@ -444,20 +469,23 @@ sealed class App : ApplicationContext
         var diagnose = _server.IsDev && _link.Token is not null;
         GameWindow.Window? window;
         GameWindow.Capture capture;
+        bool whole;
         var at = DateTimeOffset.UtcNow;
         try
         {
             // Only ever the game in front, so another window is never read.
             (window, var problem) = GameWindow.Find(onlyIfInFront: true);
             if (window is null) { Problem(problem!); return; }
-            capture = GameWindow.Grab(window, panelOnly: !diagnose);
+            // A tooltip can be anywhere in the window; a stash tab is always at its left.
+            whole = diagnose || _serverTakesCopies == true;
+            capture = GameWindow.Grab(window, panelOnly: !whole);
             // A copy holds whatever covered the game: keep it only if the game was still in front.
             if (Native.GetForegroundWindow() != window.Handle) { Problem("The game left the front during the read"); return; }
         }
         catch (Exception e) { Log($"read failed: {e}"); Problem("Couldn't copy the screen: the log says why"); return; }
         var note = _notes.Start();
         ShowNotes(window);
-        _tabs.Read(new Press(capture.Frame, at, (ok, text) => OnUi(() =>
+        _tabs.Read(new Press(capture.Frame, at, whole && _serverTakesCopies == true, (ok, text) => OnUi(() =>
         {
             _lastRead = ok ? $"{at.LocalDateTime:HH:mm} {text}" : text;
             RefreshMenu();
@@ -486,6 +514,41 @@ sealed class App : ApplicationContext
     void Sound(bool ok)
     {
         if (_soundItem.Checked) (ok ? System.Media.SystemSounds.Asterisk : System.Media.SystemSounds.Exclamation).Play();
+    }
+
+    /// <summary>What whoami said about item copies. A server that doesn't take them gets none: what's waiting is dropped.</summary>
+    void ServerTakesCopies(bool takes)
+    {
+        if (_serverTakesCopies == takes) return;
+        _serverTakesCopies = takes;
+        if (!takes)
+        {
+            var dropped = _copies.Clear();
+            if (dropped > 0) Log($"dropped {dropped} item copies: {_server.Host} doesn't take them");
+        }
+        else if (!File.Exists(ItemNoticePath))
+        {
+            // GGG's overlay rules again: say what is read, and that a press now copies more of the window.
+            Notify($"{_readKey} reads waystones and tablets too: hover one and press. Each press now copies the whole game window, and what it reads goes to your Exiled Wealth account.", ToolTipIcon.Info);
+            Remember(ItemNoticePath, true, "item notice shown");
+        }
+        RefreshMenu();
+    }
+
+    /// <summary>After a fresh link, which doesn't ask whoami: does this server take item copies?</summary>
+    async Task AskAboutCopies()
+    {
+        try { if (await _api.WhoAmIAsync() is { } who) ServerTakesCopies(who.MapItems); }
+        catch (Exception e) when (e is HttpRequestException or ScannerException or TaskCanceledException) { Log($"couldn't ask about item copies: {e.Message}"); }
+    }
+
+    /// <summary>A press read a waystone or tablet: it goes up within 7 s, with any others read meanwhile.</summary>
+    void ItemRead(DateTimeOffset at, string text)
+    {
+        try { _copies.Enqueue(at, text); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"couldn't queue an item: {e.Message}"); return; }
+        _copyTimer.Start(); // already running: this one joins the ones waiting
+        RefreshMenu();
     }
 
     /// <summary>The saved read key, or the default when there's none (or it's unreadable).</summary>
@@ -560,8 +623,8 @@ sealed class App : ApplicationContext
 
     void LoadCachedLayouts()
     {
-        if (_layoutsVersion is not null || !File.Exists(LayoutsPath)) return;
-        try { UseLayouts(LayoutSet.Parse(File.ReadAllText(LayoutsPath))); }
+        if (_layouts is not null) return;
+        try { if (_layoutCache.Load() is { } kept) UseLayouts(kept.Set, kept.ETag); }
         catch (Exception e) when (e is IOException or JsonException) { Log($"cached layouts unreadable: {e.Message}"); }
     }
 
@@ -572,12 +635,16 @@ sealed class App : ApplicationContext
         if (_link.Token is not { } token) return;
         try
         {
-            var fresh = await _api.GetLayoutsAsync(_layoutsVersion);
-            if (fresh is null) return; // ours is current
+            var fresh = await _api.GetLayoutsAsync(_layoutsETag);
+            if (fresh is null)
+            {
+                Log("layouts: unchanged");
+                if (_layouts is { } current) FetchIcons(current); // any picture that failed to download before
+                return;
+            }
             var set = LayoutSet.Parse(fresh.Value.Json);
-            Directory.CreateDirectory(DataDir);
-            await File.WriteAllTextAsync(LayoutsPath, fresh.Value.Json);
-            UseLayouts(set);
+            _layoutCache.Save(fresh.Value.Json, fresh.Value.ETag);
+            UseLayouts(set, fresh.Value.ETag);
         }
         // A 401 says the token was revoked, as one for an upload would: unlink now, not at the next press.
         catch (ScannerException e) when (e.Unauthorized)
@@ -592,11 +659,16 @@ sealed class App : ApplicationContext
         }
     }
 
-    void UseLayouts(LayoutSet set)
+    void UseLayouts(LayoutSet set, string? etag)
     {
-        _layoutsVersion = set.Version;
+        (_layouts, _layoutsETag) = (set, etag);
         _tabs.UseLayouts(set);
         Log($"layouts {set.Version} (patch {set.Patch}): {set.Layouts.Count} tabs");
+        FetchIcons(set);
+    }
+
+    void FetchIcons(LayoutSet set)
+    {
         var icons = set.Layouts.Values.SelectMany(l => l.Slots).Select(s => s.Icon).Concat((set.Open ?? []).Select(o => o.Icon)).Concat((set.Gems ?? []).Select(g => g.Icon)).OfType<string>().Distinct().ToList();
         _ = Task.Run(() => _icons.PrefetchAsync(icons));
     }
@@ -626,10 +698,11 @@ sealed class App : ApplicationContext
         // Anything escaping here would take down the tray app.
         catch (Exception e) { Log($"diagnostic capture failed: {e}"); return; }
         finally { RefreshMenu(); }
-        await Drain();
+        await DrainShots();
     }
 
-    async Task Drain()
+    /// <param name="copiesOnly">Item copies alone, leaving a batch of reads to go on collecting.</param>
+    async Task Drain(bool copiesOnly = false)
     {
         // The token this drain sends with: a 401 unlinks only if it's still the current one (LinkState).
         if (_draining || _link.Token is not { } token || DateTime.UtcNow < _nextAttempt) return;
@@ -638,10 +711,13 @@ sealed class App : ApplicationContext
         try
         {
             // This drain takes everything waiting, so the batch ends here; a press during the request starts a new one.
-            _batch.Taken();
-            _debounce.Stop();
-            int pending = _server.IsDev ? _queue.Pending().Count : 0, reads = _snapshots.Pending().Count;
-            if (pending + reads == 0) return;
+            if (!copiesOnly)
+            {
+                _batch.Taken();
+                _debounce.Stop();
+            }
+            int reads = copiesOnly ? 0 : _snapshots.Pending().Count, copies = _copies.Pending().Count;
+            if (reads + copies == 0) return;
             var outcome = UploadOutcome.Stored;
             TimeSpan? retryAfter = null;
             if (reads > 0)
@@ -651,12 +727,13 @@ sealed class App : ApplicationContext
                 Log($"sync: {sentReads} of {reads} reads stored, {_snapshots.Pending().Count} still waiting ({outcome})");
                 synced = outcome == UploadOutcome.Stored;
             }
-            // Dev's screenshots: not after a 401 or 429 in this drain, and their own 401 or 429 counts like the sync's.
-            if (pending > 0 && !outcome.StopsDrain())
+            // Item copies: not after a 401 or 429 in this drain, and their own counts like the sync's.
+            if (copies > 0 && !outcome.StopsDrain())
             {
-                var (sent, shots) = await _queue.DrainAsync(_api);
-                Log($"drain: {sent} of {pending} uploaded, {_queue.Pending().Count} still waiting ({shots})");
-                if (shots.StopsDrain()) outcome = shots;
+                var (sentCopies, how, wait, notTaken) = await _copies.SyncAsync(_api);
+                Log($"item copies: {sentCopies} of {copies} stored, {_copies.Pending().Count} still waiting ({how})");
+                if (how.StopsDrain()) { outcome = how; retryAfter = wait; }
+                if (notTaken) ServerTakesCopies(false);
             }
             switch (outcome)
             {
@@ -670,10 +747,37 @@ sealed class App : ApplicationContext
         finally
         {
             _draining = false;
+            // Reads queued during the request: their wait may have run out while it was busy.
+            if (_batch.Collecting) { _debounce.Stop(); _debounce.Start(); }
             RefreshMenu();
         }
         // A start-up that couldn't reach the server: this upload got through, so finish its check now.
         if (synced && _link.NeedsAccountCheck && await CheckAccount()) await LoadLayouts();
+    }
+
+    /// <summary>
+    /// Dev only: sends the waiting screenshots, with a wait of their own when the server has had enough of them.
+    /// </summary>
+    async Task DrainShots()
+    {
+        if (!_server.IsDev || _sendingShots || _link.Token is not { } token || DateTime.UtcNow < _nextShots) return;
+        int pending = _queue.Pending().Count;
+        if (pending == 0) return;
+        _sendingShots = true;
+        try
+        {
+            var (sent, outcome) = await _queue.DrainAsync(_api);
+            Log($"screenshots: {sent} of {pending} uploaded, {_queue.Pending().Count} still waiting ({outcome})");
+            if (outcome == UploadOutcome.Unlinked) Link(new LinkEvent.Refused(token));
+            else if (outcome == UploadOutcome.RetryLater) _nextShots = DateTime.UtcNow + ShotsWait;
+        }
+        // Anything escaping here would take down the tray app; the next tick tries again.
+        catch (Exception e) { Log($"sending screenshots failed: {e}"); }
+        finally
+        {
+            _sendingShots = false;
+            RefreshMenu();
+        }
     }
 
     async Task LinkOrUnlink()
@@ -726,6 +830,7 @@ sealed class App : ApplicationContext
             if (_link.Kind == LinkKind.Linking) Link(new LinkEvent.LinkFailed());
         }
         if (_link.Kind != LinkKind.Linked) return;
+        await AskAboutCopies();
         await LoadLayouts();
         await Drain();
     }
@@ -742,7 +847,8 @@ sealed class App : ApplicationContext
         var wait = retryAfter ?? TimeSpan.FromMilliseconds(Math.Min(_retry.Interval * 2, RetryMax.TotalMilliseconds));
         if (wait < RetryMin) wait = RetryMin;
         if (wait > RetryAfterMax) wait = RetryAfterMax;
-        _retry.Interval = (int)Math.Min(wait.TotalMilliseconds, RetryMax.TotalMilliseconds);
+        // Half a second past the wait: a tick just before its end would leave everything for the tick after.
+        _retry.Interval = (int)Math.Min(wait.TotalMilliseconds, RetryMax.TotalMilliseconds) + 500;
         _nextAttempt = DateTime.UtcNow + wait;
         Log($"server can't take uploads right now: next try in {(int)wait.TotalSeconds} s");
     }
@@ -779,9 +885,10 @@ sealed class App : ApplicationContext
         _versionItem.Text = $"Version {Version}: {update.Status}";
         _updateItem.Text = update.Action;
         _updateItem.Enabled = update.ActionEnabled;
-        _queueItem.Text = _server.IsDev
-            ? $"Waiting to upload: {_snapshots.Pending().Count} reads, {_queue.Pending().Count} screenshots"
-            : $"Waiting to upload: {_snapshots.Pending().Count} reads";
+        var copies = _copies.Pending().Count;
+        _queueItem.Text = $"Waiting to upload: {_snapshots.Pending().Count} reads"
+            + (_server.IsDev ? $", {_queue.Pending().Count} screenshots" : "")
+            + (copies > 0 ? $", {copies} items" : "");
         var setAside = _snapshots.SetAsideCount();
         _setAsideItem.Text = $"Set aside: {setAside} reads";
         _setAsideItem.Visible = setAside > 0;
@@ -853,6 +960,7 @@ sealed class App : ApplicationContext
         {
             _retry.Dispose();
             _debounce.Dispose();
+            _copyTimer.Dispose();
             _layoutRefresh.Dispose();
             _updateTimer.Dispose();
             _foreground.Dispose();
